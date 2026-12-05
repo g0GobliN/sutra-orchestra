@@ -1034,17 +1034,23 @@ export function apply(ctx, config = {}) {
         // An assignment whose child stopped answering is reported, not left
         // silent. The host is asked first: only it can say a child is gone.
         for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
-        // A parked report is retried here and consumed on success: the parked
-        // copy is the record, so a delivery removes it instead of leaving a
-        // second one behind.
-        // The parked copy is taken before the attempt and put back only when
-        // the attempt failed: a retry that keeps the file would re-report on
-        // every tick.
-        for (const report of scoped.parkedReports()) {
-          scoped.dropParkedReport(report.assignmentId)
-          const outcome = deliverAssignment(report)
-          if (!outcome?.ok) hub.parkReport(report)
-        }
+      })
+    }
+
+    // Parked reports are global, but delivery must run in the parent's
+    // workspace scope because the company facade is scope-dependent.
+    for (const report of hub.parkedReports()) {
+      const placement = hub.findBySession(report.parentSessionId)
+      // Keep the report parked until its parent can be resolved.
+      if (!placement) continue
+
+      const scoped = hub.get(placement)
+      if (!scoped) continue
+
+      storage.run(scopeOfCompany(scoped), () => {
+        hub.dropParkedReport(report.assignmentId)
+        // deliverReport() re-parks the report if delivery still fails.
+        deliverAssignment(report)
       })
     }
   }, 60 * 1000)

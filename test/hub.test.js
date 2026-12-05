@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -132,7 +132,8 @@ test('the legacy store is partitioned by evidence, ambiguous records are quarant
 
   // A second run neither moves nor duplicates anything.
   const again = hub.migrate({ snapshot: false })
-  assert.equal(again.alreadyComplete, true)
+  assert.ok(again.journal.completedAt, 'the pass finishes once the loss is accepted')
+  assert.equal(hub.migrate({ snapshot: false }).alreadyComplete, true)
   assert.ok(existsSync(join(root, 'workspaces', leftId, 'tasks', 'task_left.json')))
 })
 
@@ -309,4 +310,169 @@ test('a child stays bound to the workspace that started it, across restarts', ()
   assert.equal(found.workspaceRoot, '/tmp/child-repo')
   assert.equal(found.source, 'child')
   assert.equal(reopened.workspaceForChild('child_unknown'), null)
+})
+
+
+test('a migrated workspace is a workspace after a restart, not leftover data', () => {
+  const root = homeRoot('migrated-visible')
+  const only = folder('migrated-visible-ws')
+  const id = workspaceId(only)
+  writeJson(join(root, 'tasks', 'task_visible.json'), { id: 'task_visible', subject: 'Visible', workspaceId: id, workspaceRoot: only })
+
+  const first = new WorkspaceHub({ root })
+  first.migrate({ snapshot: false })
+
+  // The migration creates the workspace, so it must record the same shape a
+  // workspace has when it is opened, plus where it came from.
+  const meta = readJson(join(root, 'workspaces', id, 'workspace.json'))
+  assert.equal(meta.workspaceId, id)
+  assert.equal(meta.workspaceRoot, only)
+  assert.equal(meta.repositoryRoot, only)
+  assert.equal(meta.source, 'migration')
+  assert.ok(meta.createdAt, 'the workspace records when the migration created it')
+
+  // list() only sees directories that carry workspace.json; without it the
+  // migrated files would be invisible after a restart and be migrated again.
+  const reopened = new WorkspaceHub({ root })
+  assert.deepEqual(reopened.list().map(company => company.workspace.id), [id])
+  assert.ok(reopened.get(workspaceFor(only)).getTask('task_visible'), 'the migrated task is still readable')
+})
+
+test('a legacy session moves only when it names a workspace, and blocks completion until it can', () => {
+  const root = homeRoot('session-evidence')
+  const only = folder('session-evidence-ws')
+  const id = workspaceId(only)
+  writeJson(join(root, 'sessions', 'sess-1.json'), { sessionId: 'sess-1', workspaceRoot: only })
+  writeJson(join(root, 'sessions', 'sess-orphan.json'), { sessionId: 'sess-orphan' })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+
+  assert.ok(existsSync(join(root, 'workspaces', id, 'sessions', 'sess-1.json')), 'a session that names its workspace moves')
+  assert.equal(existsSync(join(root, 'sessions', 'sess-1.json')), false)
+  assert.ok(existsSync(join(root, 'sessions', 'sess-orphan.json')), 'a session that names nothing stays in the legacy store')
+  assert.equal(
+    existsSync(join(root, 'workspaces', 'quarantine', 'sessions', 'sess-orphan.json')),
+    false,
+    'it is never copied into a guessed workspace',
+  )
+  assert.deepEqual(result.journal.problems, [{ kind: 'sessions', file: 'sess-orphan.json', reason: 'no workspace evidence' }])
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /sessions\/sess-orphan\.json/)
+  assert.equal(result.journal.completedAt, null, 'an unattributed record blocks completion')
+  assert.equal(readJson(join(root, 'migration.json')).completedAt, null)
+})
+
+test('a completed journal from the previous format is re-run and rewritten', () => {
+  const root = homeRoot('journal-v1')
+  writeJson(join(root, 'migration.json'), {
+    version: 1,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    completedAt: '2026-01-01T00:01:00.000Z',
+    snapshot: null,
+    moved: {},
+    quarantined: [],
+    problems: [],
+  })
+
+  // A move the old pass never finished must not be trusted either.
+  writeJson(join(root, 'tasks', 'task_v1.json'), { id: 'task_v1', subject: 'Recorded as moved, still here' })
+  const journalPath = join(root, 'migration.json')
+  const seeded = readJson(journalPath)
+  seeded.moved = {
+    'tasks/task_v1.json': 'workspaces/ghost/tasks/task_v1.json',
+    'tasks/task_gone.json': 'workspaces/ghost/tasks/task_gone.json',
+  }
+  writeJson(journalPath, seeded)
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+
+  assert.equal(result.journal.moved['tasks/task_v1.json'], undefined, 'a move whose destination is gone is re-run')
+  assert.ok(
+    result.journal.lost.some(entry => entry.file === 'task_gone.json'),
+    'a record a previous pass lost is named instead of forgotten',
+  )
+  assert.equal(result.alreadyComplete, false, 'a version-1 stamp is never trusted')
+  const written = readJson(join(root, 'migration.json'))
+  assert.equal(written.version, 2, 'the downgrade reaches the file even when nothing needs moving')
+  assert.equal(written.completedAt, null, 'a pass that lost a record is not stamped complete')
+  assert.ok(written.lost.length >= 1, 'the loss survives on disk')
+
+  // An operator who accepts the loss clears the entry; the next pass finishes.
+  writeJson(journalPath, { ...written, lost: [] })
+  const again = hub.migrate({ snapshot: false })
+  assert.ok(again.journal.completedAt, 'the pass finishes once the loss is accepted')
+  assert.equal(hub.migrate({ snapshot: false }).alreadyComplete, true)
+})
+
+test('an accepted record is taken back when its evidence appears', () => {
+  const home = homeRoot('late-evidence')
+  const workspace = folder('late-evidence')
+  writeJson(join(home, 'sessions', 'sess_late.json'), { id: 'sess_late', cwd: null })
+
+  const hub = new WorkspaceHub({ root: home })
+  hub.migrate()
+  hub.migrate({ accept: true })
+
+  // The record later gains the evidence it was missing: the next pass takes it
+  // back instead of leaving an accepted record behind forever.
+  writeJson(join(home, 'sessions', 'sess_late.json'), { id: 'sess_late', note: `Repo ${workspace}` })
+  new WorkspaceHub({ root: home }).migrate()
+  assert.ok(existsSync(join(hub.homeOf(workspaceId(workspace)), 'sessions', 'sess_late.json')), 'the record arrived')
+})
+
+test('an operator can accept the records a pass could not place', () => {
+  const root = homeRoot('accept-problems')
+  writeJson(join(root, 'sessions', 'sess_unknown.json'), { id: 'sess_unknown', startedAt: '2026-01-01T00:00:00.000Z' })
+
+  const hub = new WorkspaceHub({ root })
+  const first = hub.migrate({ snapshot: false })
+  assert.ok(first.journal.problems.some(entry => entry.file === 'sess_unknown.json'), 'the record is reported')
+  assert.equal(first.journal.completedAt, null, 'an unattributed record blocks completion')
+
+  const accepted = hub.migrate({ snapshot: false, accept: true })
+  assert.equal(accepted.journal.problems.length, 0)
+  assert.ok(accepted.accepted >= 1, 'the decision is recorded')
+  assert.ok(accepted.journal.completedAt, 'the pass can now finish')
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /sessions\/sess_unknown\.json — .* \(accepted\)/)
+})
+
+test('a path in prose is not workspace evidence when no workspace contains it', () => {
+  const root = homeRoot('prose-path')
+  writeJson(join(root, 'tasks', 'task_prose.json'), {
+    id: 'task_prose',
+    subject: 'Interpreter',
+    description: 'see /usr/bin/env for the interpreter',
+  })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+
+  assert.equal(result.quarantined, 1, 'a bare path outside every known workspace is not evidence')
+  assert.ok(existsSync(join(root, 'workspaces', 'quarantine', 'tasks', 'task_prose.json')))
+  assert.ok(existsSync(join(root, 'tasks', 'task_prose.json')), 'the original is left in place')
+  // No workspace was invented from the path.
+  assert.deepEqual(readdirSync(join(root, 'workspaces')).filter(name => name !== 'quarantine'), [])
+})
+
+test('resuming a partial pass reports an unattributed record once, and clears it when it is resolved', () => {
+  const root = homeRoot('resume')
+  const only = folder('resume-ws')
+  writeJson(join(root, 'sessions', 'sess-later.json'), { sessionId: 'sess-later' })
+
+  const first = new WorkspaceHub({ root })
+  const partial = first.migrate({ snapshot: false })
+  assert.equal(partial.journal.problems.length, 1)
+
+  // A crash, or simply a second pass, scans the same record again.
+  const resumed = first.migrate({ snapshot: false })
+  assert.equal(resumed.journal.problems.length, 1, 'a resumed pass does not repeat the entry')
+  assert.equal(resumed.journal.completedAt, null)
+
+  // Once the record names its workspace, the next pass finishes the job.
+  writeJson(join(root, 'sessions', 'sess-later.json'), { sessionId: 'sess-later', workspaceRoot: only })
+  const finished = first.migrate({ snapshot: false })
+  assert.equal(finished.journal.problems.length, 0, 'the resolved entry is not carried forward')
+  assert.ok(existsSync(join(root, 'workspaces', workspaceId(only), 'sessions', 'sess-later.json')))
+  assert.ok(finished.journal.completedAt, 'the pass is complete once every store is placed')
 })

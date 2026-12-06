@@ -1040,18 +1040,17 @@ export function apply(ctx, config = {}) {
   // isolated on its own, and a failure is logged rather than propagated. A
   // tick that is still running when the next one fires is skipped, so a slow
   // workspace cannot stack ticks on top of each other.
-  // Ownership of the running tick is a token, not a flag plus a counter: a run
-  // written off as stuck keeps its own object, so its `finally` can only clear
-  // a guard it still holds. A boolean and a generation number have to agree
-  // with each other on every path; one token cannot disagree with itself.
+  // Ownership of the running tick is the run's own object, not a flag: only the
+  // run holding it clears it, so a body that resumes late can never free the
+  // guard of a newer one.
+  //
+  // The body runs only from the interval and is synchronous, so today two ticks
+  // cannot overlap and the guard does not fire. It stays because not overlapping
+  // is a requirement rather than an accident of the current code: the day the
+  // body awaits anything, or a second caller asks for a catch-up run, the guard
+  // is already in place and needs no change to start working. One comparison per
+  // minute is a fair price for the requirement surviving a refactor.
   let running = null
-  /** How long one tick may hold the guard before the next one takes it back. */
-  // The body below is synchronous: nothing it calls waits, so a callback always
-  // finishes before the timer can fire again and `running` is only ever held by
-  // a re-entrant call, which cannot happen. The guard logs one interval that
-  // overlaps rather than letting a second body run against the same stores, and
-  // it never releases another run's ownership: only the run holding `running`
-  // clears it, so a body that somehow resumes cannot free a newer one.
   const livenessTick = setInterval(() => {
     if (running) {
       recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running' })
@@ -1327,17 +1326,22 @@ export function apply(ctx, config = {}) {
         // waiting. The mark goes into the file because this process may not be
         // the one that retries: an in-memory list would forget on restart and
         // hand the same report over again.
+        // A mark that throws and a mark that quietly answers `false` are the same
+        // fact: the file cannot say the parent has this report. Both go to the
+        // memory that stands in for the file.
+        let marked = false
+        let markingError = null
         try {
-          hub.markParkedReportDelivered(report.assignmentId)
-        } catch (markingError) {
-          // The parent already has this report, so this process must not hand it
-          // over again even though the file cannot say so: the mark failing is
-          // the one case where memory has to stand in for the file.
+          marked = hub.markParkedReportDelivered(report.assignmentId) !== false
+        } catch (error) {
+          markingError = error
+        }
+        if (!marked) {
           deliveredParked.add(report.assignmentId)
           recordTickProblem(scoped, 'report/undeliverable-marker', {
             assignmentId: report.assignmentId,
             error: describeError(error),
-            markingError: describeError(markingError),
+            markingError: describeError(markingError ?? 'the copy could not be marked'),
           })
         }
       }

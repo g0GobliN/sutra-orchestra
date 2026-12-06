@@ -660,20 +660,22 @@ test('a tick still running is skipped, and the guard belongs to its own run', as
     }
     return original.call(this)
   }
-  const result = original.call(store)
-
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(reentered, 1, 'the overlapping fire really did run')
-  // The mock timer may process the same due window twice while the body is
-  // paused; what matters is that the overlapping fire logged instead of running.
+  // Every overlapping fire must log instead of running a body. The mock timer
+  // can deliver the same due window more than once while the body is paused, so
+  // the count is compared with the nested one: nothing may be added by the outer
+  // fire, which is what "exactly the overlapping fires were skipped" means.
   assert.ok(nestedSkipped.length >= 1, 'the overlapping fire is skipped, not stacked')
-  for (const event of nestedSkipped) assert.match(event.data.reason, /still running/)
+  const outer = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped')
+  assert.equal(outer.length, nestedSkipped.length, 'no further fire was skipped after the body returned')
+  for (const event of outer) assert.match(event.data.reason, /still running/)
   // The run that owned the guard cleared it on its way out: the next interval
   // starts a fresh body rather than skipping for the life of the process.
-  const before = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped').length
+  const before = outer.length
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped').length, before)
-  void result
+  assert.equal(reentered, 1, 'the later tick ran its own body rather than skipping')
 })
 
 test('an unexpected ticker error is caught and logged instead of killing the host', async t => {
@@ -814,6 +816,37 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(restarted.deliveredParkedReports().length, 0, 'the leftover file is cleared')
   assert.equal(afterRestart, 0, 'and clearing it delivered nothing')
+})
+
+test('a mark that quietly answers no is treated like one that throws', async t => {
+  const h = tickingHarness(t)
+  const { hub } = h
+  const parent = 'session-tick-quiet-mark'
+  const { started } = await spawnChild(h, parent)
+  const store = hub.get(placementOf(h.workspace))
+  const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...record, status: 'COMPLETED', text: 'delivered but unmarkable' })
+
+  let attempts = 0
+  const deliver = hub.deliverReport.bind(hub)
+  hub.deliverReport = report => {
+    attempts += 1
+    return deliver(report)
+  }
+  hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
+  // A mark that returns false without throwing is the same fact as one that
+  // throws: the file cannot say the parent has the report.
+  hub.markParkedReportDelivered = () => false
+
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(attempts, 1, 'the parent receives the report once')
+  const marker = storeEvents(h.home).filter(event => event.type === 'report/undeliverable-marker')
+  assert.equal(marker.length, 1, 'the unmarkable copy is named')
+  assert.match(marker[0].data.markingError, /could not be marked/)
+
+  assert.doesNotThrow(() => tick(h, 3))
+  assert.equal(attempts, 1, 'this process still refuses to hand it over twice')
+  assert.equal(storeEvents(h.home).filter(event => event.type === 'report/undeliverable-marker').length, 1)
 })
 
 test('a copy that cannot even be marked is still not delivered twice', async t => {

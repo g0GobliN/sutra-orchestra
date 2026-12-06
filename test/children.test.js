@@ -652,11 +652,12 @@ test('a tick that outlives two intervals releases the guard instead of skipping 
   const store = hub.get(placementOf(h.workspace))
 
   // A clock the test can move, so a tick that never returns can be reached
-  // without actually hanging the suite.
-  const realNow = Date.now
+  // without actually hanging the suite. The guard reads a monotonic clock, so
+  // the stub has to reach that one.
+  const realNow = performance.now.bind(performance)
   let offset = 0
-  Date.now = () => realNow() + offset
-  t.after(() => { Date.now = realNow })
+  performance.now = () => realNow() + offset
+  t.after(() => { performance.now = realNow })
 
   let blocked = true
   let reentered = 0
@@ -711,4 +712,26 @@ test('disposing the plugin clears the ticker so no further tick runs', async t =
   const before = hubEvents(h.rootHome).length
   assert.doesNotThrow(() => tick(h, 2), 'a fired timer after dispose does nothing')
   assert.equal(hubEvents(h.rootHome).length, before, 'no tick ran after dispose')
+})
+
+test('a copy that cannot be unlinked is not delivered a second time', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-undroppable'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  const store = h.hub.get(placementOf(h.workspace))
+  const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...record, status: 'COMPLETED', text: 'delivered once' })
+
+  hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
+  assert.doesNotThrow(() => tick(h, 1))
+
+  // The delivery stands. The unlink failure is named, and the copy is not sent
+  // to the parent again on the next tick because the ledger now says delivered.
+  const undroppable = storeEvents(h.home).filter(event => event.type === 'report/undroppable')
+  assert.equal(undroppable.length, 1, 'the failed unlink is named')
+  assert.match(undroppable[0].data.error, /read-only/)
+  const before = hub.reportsFor(parent).length
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(hub.reportsFor(parent).length, before, 'a delivered report is never delivered twice')
 })

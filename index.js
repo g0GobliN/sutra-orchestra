@@ -1035,6 +1035,11 @@ export function apply(ctx, config = {}) {
   let ticking = false
   /** How long one tick may hold the guard before the next one takes it back. */
   const STUCK_TICK_MS = 2 * 60 * 1000
+  /**
+   * A monotonic clock: the wall clock can jump backwards (NTP, a laptop waking)
+   * and would then keep a stuck tick stuck for as long as the jump lasted.
+   */
+  const uptimeMs = () => Math.round(performance.now())
   let startedAt = 0
   const livenessTick = setInterval(() => {
     if (ticking) {
@@ -1042,7 +1047,7 @@ export function apply(ctx, config = {}) {
       // process, and every workspace would stop being renewed. After two
       // intervals the guard is treated as stuck and released; the slow tick may
       // still be running, which is preferable to silence.
-      const waited = Date.now() - startedAt
+      const waited = uptimeMs() - startedAt
       if (waited < STUCK_TICK_MS) {
         recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running', waitedMs: waited })
         return
@@ -1051,7 +1056,7 @@ export function apply(ctx, config = {}) {
       ticking = false
     }
     ticking = true
-    startedAt = Date.now()
+    startedAt = uptimeMs()
     try {
       runLivenessTick()
     } catch (error) {
@@ -1129,6 +1134,8 @@ export function apply(ctx, config = {}) {
     // that left the queue is forgotten, and can be named again if it returns.
     const stillParked = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
+    // Bounded by the queue, always: an id this tick drops is forgotten here, and
+    // the prune above forgets an id another path dropped.
     for (const report of parked) {
       try {
         retryParkedReport(report, placementOf)
@@ -1204,7 +1211,17 @@ export function apply(ctx, config = {}) {
       }
     })
     if (delivered?.ok) {
-      hub.dropParkedReport(report.assignmentId)
+      // The parent has the report; the file is only bookkeeping now. A failed
+      // unlink must not turn a delivered report into a second delivery, so the
+      // failure is named and the copy is left for the ledger check to clear.
+      try {
+        hub.dropParkedReport(report.assignmentId)
+      } catch (error) {
+        recordTickProblem(scoped, 'report/undroppable', {
+          assignmentId: report.assignmentId,
+          error: describeError(error),
+        })
+      }
       parkNoted.delete(report.assignmentId)
     }
   }

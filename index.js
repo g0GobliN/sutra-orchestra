@@ -1052,16 +1052,6 @@ export function apply(ctx, config = {}) {
       })
     }
 
-    // One line per parked report whose parent cannot be placed, so an
-    // operator sees it without the tick re-logging the same report forever.
-    // The set is pruned to the reports still on disk, so a delivered or
-    // removed assignment does not keep an entry (or a silent re-park) forever.
-    const parkNoted = new Set()
-    function parkUnplaceable(report) {
-      if (parkNoted.has(report.assignmentId)) return
-      parkNoted.add(report.assignmentId)
-      hub.logEvent('report/unplaceable', { assignmentId: report.assignmentId, parentSessionId: report.parentSessionId, reason: 'the hub knows no workspace for the parent session' })
-    }
     // A session resolves to one workspace for the whole tick: many reports can
     // share a parent, and findBySession scans every workspace.
     const placements = new Map()
@@ -1071,7 +1061,9 @@ export function apply(ctx, config = {}) {
     }
 
     // Parked reports are global, but delivery must run in the parent's
-    // workspace scope because the company facade is scope-dependent.
+    // workspace scope because the company facade is scope-dependent. The hub
+    // mutation that removes a delivered copy happens after that scope closes:
+    // the parked store belongs to the hub, not to a company.
     const parked = hub.parkedReports()
     const stillParked = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
@@ -1085,28 +1077,27 @@ export function apply(ctx, config = {}) {
         parkUnplaceable(report)
         continue
       }
-
-      storage.run(scopeOfCompany(scoped), () => {
+      const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.
-        // `hub.deliverReport()` re-parks the report itself when the parent
-        // cannot be placed or the workspace disagrees; for any other refusal
-        // the copy simply stays where it is.
-        let outcome = null
+        // `deliverAssignment` reaches `hub.deliverReport()`, which parks the
+        // report again by itself when the parent cannot be placed or the
+        // workspace disagrees; any other refusal leaves the copy where it is.
         try {
-          outcome = deliverAssignment(report)
+          return deliverAssignment(report)
         } catch (error) {
           // Logging must not abort the tick: a throw here would skip every
           // remaining parked report.
           try {
             scoped.logEvent('report/retry-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'controller')
           } catch { /* the durable copy is the record */ }
-        }
-        if (outcome?.ok) {
-          hub.dropParkedReport(report.assignmentId)
-          parkNoted.delete(report.assignmentId)
+          return null
         }
       })
+      if (delivered?.ok) {
+        hub.dropParkedReport(report.assignmentId)
+        parkNoted.delete(report.assignmentId)
+      }
     }
   }, 60 * 1000)
   /**

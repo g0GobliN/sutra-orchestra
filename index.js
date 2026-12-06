@@ -1009,6 +1009,12 @@ export function apply(ctx, config = {}) {
   // is built once, outside the tick, because a set rebuilt inside it would
   // forget what it had already said.
   const parkNoted = new Set()
+  /**
+   * Assignment ids whose report the parent already received but whose parked
+   * file could not be removed. The file is bookkeeping; the delivery is not
+   * repeated on account of it.
+   */
+  const deliveredParked = new Set()
   function parkUnplaceable(report) {
     if (parkNoted.has(report.assignmentId)) return
     parkNoted.add(report.assignmentId)
@@ -1132,11 +1138,16 @@ export function apply(ctx, config = {}) {
     // Anyone may deliver a copy (a request path, another host), so the memory of
     // what has already been named is pruned against what is still on disk: an id
     // that left the queue is forgotten, and can be named again if it returns.
-    const stillParked = new Set(parked.map(report => report.assignmentId))
+    // A copy whose unlink failed is still on disk but already delivered; the
+    // next tick must not hand the parent the same report twice.
+    const settled = parked.filter(report => deliveredParked.has(report.assignmentId))
+    for (const report of settled) deliveredParked.delete(report.assignmentId)
+    const retryable = parked.filter(report => !settled.includes(report))
+    const stillParked = new Set(retryable.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
     // Bounded by the queue, always: an id this tick drops is forgotten here, and
     // the prune above forgets an id another path dropped.
-    for (const report of parked) {
+    for (const report of retryable) {
       try {
         retryParkedReport(report, placementOf)
       } catch (error) {
@@ -1215,6 +1226,9 @@ export function apply(ctx, config = {}) {
       // unlink must not turn a delivered report into a second delivery, so the
       // failure is named and the copy is left for the ledger check to clear.
       try {
+        // Read it before dropping: once the file is gone, only this in-memory
+        // set can tell the next tick that the parent already has this report.
+        deliveredParked.add(report.assignmentId)
         hub.dropParkedReport(report.assignmentId)
       } catch (error) {
         recordTickProblem(scoped, 'report/undroppable', {

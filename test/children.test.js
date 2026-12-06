@@ -719,19 +719,28 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
   const parent = 'session-tick-undroppable'
   const { started } = await spawnChild(h, parent)
   const hub = h.hub
-  const store = h.hub.get(placementOf(h.workspace))
+  const store = hub.get(placementOf(h.workspace))
   const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
   hub.parkReport({ ...record, status: 'COMPLETED', text: 'delivered once' })
 
+  // The hub writes the report file once and answers `duplicate` afterwards, so
+  // the file cannot show a second attempt: count the attempts themselves.
+  const deliver = hub.deliverReport
+  let attempts = 0
+  hub.deliverReport = function counted(report) {
+    attempts += 1
+    return deliver.call(this, report)
+  }
   hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
-  assert.doesNotThrow(() => tick(h, 1))
 
-  // The delivery stands. The unlink failure is named, and the copy is not sent
-  // to the parent again on the next tick because the ledger now says delivered.
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(attempts, 1, 'the parent receives the report once')
   const undroppable = storeEvents(h.home).filter(event => event.type === 'report/undroppable')
   assert.equal(undroppable.length, 1, 'the failed unlink is named')
   assert.match(undroppable[0].data.error, /read-only/)
-  const before = hub.reportsFor(parent).length
+
+  // The copy is still on disk, and the next tick must not hand it over again.
+  assert.equal(hub.parkedReports().length, 1, 'the file is still there')
   assert.doesNotThrow(() => tick(h, 1))
-  assert.equal(hub.reportsFor(parent).length, before, 'a delivered report is never delivered twice')
+  assert.equal(attempts, 1, 'a delivered report is never delivered a second time')
 })

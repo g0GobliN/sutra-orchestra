@@ -1014,10 +1014,11 @@ export function apply(ctx, config = {}) {
   // is appending to it.
   let legacyAdoptedAt = null
   function adoptLegacyReports() {
-    // A line written after a successful pass — a store that refused a report
-    // falls back to this file — would otherwise wait for a restart, so the pass
-    // runs again whenever the file has changed since it was last read. A pass
-    // that is busy keeps its old stamp and tries again on the next tick.
+    // A line written after a pass — a store that refused a report falls back to
+    // this file — would otherwise sit unread until the next restart, so the pass
+    // runs again whenever the file has changed since it was last read. A line the
+    // store keeps refusing is not retried by that alone: it stays written down,
+    // and the operator sees it in the refusal event.
     let stamp = null
     try {
       const info = statSync(join(hub.root, 'undelivered', 'events.jsonl'))

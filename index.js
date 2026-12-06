@@ -1033,12 +1033,25 @@ export function apply(ctx, config = {}) {
   // tick that is still running when the next one fires is skipped, so a slow
   // workspace cannot stack ticks on top of each other.
   let ticking = false
+  /** How long one tick may hold the guard before the next one takes it back. */
+  const STUCK_TICK_MS = 2 * 60 * 1000
+  let startedAt = 0
   const livenessTick = setInterval(() => {
     if (ticking) {
-      recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running' })
-      return
+      // A tick that never returns would otherwise skip for the life of the
+      // process, and every workspace would stop being renewed. After two
+      // intervals the guard is treated as stuck and released; the slow tick may
+      // still be running, which is preferable to silence.
+      const waited = Date.now() - startedAt
+      if (waited < STUCK_TICK_MS) {
+        recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running', waitedMs: waited })
+        return
+      }
+      recordTickProblem(null, 'tick/stuck', { reason: 'a tick outlived two intervals and was released', waitedMs: waited })
+      ticking = false
     }
     ticking = true
+    startedAt = Date.now()
     try {
       runLivenessTick()
     } catch (error) {
@@ -1111,6 +1124,9 @@ export function apply(ctx, config = {}) {
       recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
       return
     }
+    // Anyone may deliver a copy (a request path, another host), so the memory of
+    // what has already been named is pruned against what is still on disk: an id
+    // that left the queue is forgotten, and can be named again if it returns.
     const stillParked = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
     for (const report of parked) {

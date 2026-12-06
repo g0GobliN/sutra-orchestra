@@ -1167,7 +1167,9 @@ export function apply(ctx, config = {}) {
         const firstSeen = missingSince.get(waitKey) ?? Date.now()
         missingSince.set(waitKey, firstSeen)
         if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
-        missingSince.delete(waitKey)
+        // Every reason this assignment was waiting under, so a report that moved
+        // from one branch to the other does not keep a stale first-seen time.
+        for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
         hub.archiveParkedReport(report.assignmentId, 'no-workspace')
         parkNoted.delete(report.assignmentId)
         hub.logEvent('report/orphaned', {

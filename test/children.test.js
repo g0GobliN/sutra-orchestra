@@ -647,6 +647,62 @@ test('a lookup that throws names its report once and keeps the copy', async t =>
   )
 })
 
+test('a settled record whose delivery throws is kept as a copy', async t => {
+  const h = tickingHarness(t)
+  const { hub } = h
+  const parent = 'session-tick-swept'
+  await spawnChild(h, parent)
+  const store = hub.get(placementOf(h.workspace))
+  const opened = store.openAssignment({
+    childId: 'child-tick-swept',
+    parentSessionId: parent,
+    stage: 'implement',
+  })
+  // A sweep only settles a record the host calls gone, and this harness has no
+  // host list: the settled record a sweep would return is the input here.
+  const settled = store.settleAssignment({ assignmentId: opened.assignmentId }, { status: 'WORKER_LOST' })
+  store.sweepAssignments = () => [settled]
+  const writer = hub.deliverReport
+  hub.deliverReport = () => {
+    throw new Error('the report writer is unavailable')
+  }
+
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(
+    storeEvents(h.home).filter(event => event.type === 'assignment/delivery-failed').length,
+    1,
+    'the failed delivery is named',
+  )
+  assert.equal(hub.parkedReports().length, 1, 'the report survives the failed write')
+  assert.equal(hub.parkedReports()[0].assignmentId, opened.assignmentId, 'the copy is the settled record')
+
+  hub.deliverReport = writer
+  tick(h, 1)
+  assert.equal(hub.parkedReports().length, 0, 'the retry delivers it once the writer is back')
+
+  // A report that cannot be written and cannot be kept is the one case that
+  // must leave a line: nothing else would say the outcome was lost.
+  const second = store.openAssignment({ childId: 'child-tick-swept-2', parentSessionId: parent, stage: 'implement' })
+  const settledAgain = store.settleAssignment({ assignmentId: second.assignmentId }, { status: 'WORKER_LOST' })
+  store.sweepAssignments = () => [settledAgain]
+  hub.deliverReport = () => {
+    throw new Error('the report writer is unavailable')
+  }
+  hub.parkReport = () => {
+    throw new Error('the parked directory is read-only')
+  }
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(
+    storeEvents(h.home).filter(event => event.type === 'assignment/repark-failed').length,
+    1,
+    'a report that cannot be kept is named',
+  )
+  // A record whose outcome went nowhere is the one the CEO must be able to see.
+  const lost = store.assignments.history.at(-1)
+  assert.equal(lost.deliveredAt, null, 'the ledger does not claim delivery')
+  assert.equal(lost.status, 'WORKER_LOST', 'the outcome is recorded even though the report was lost')
+})
+
 test('a tick still running is skipped, and the guard belongs to its own run', async t => {
   const h = tickingHarness(t)
   await spawnChild(h, 'session-tick-overlap')

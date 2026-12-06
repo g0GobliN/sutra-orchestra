@@ -1259,11 +1259,22 @@ export function apply(ctx, config = {}) {
       try {
         deliverAssignment(record)
       } catch (error) {
-        // The record stays undelivered, so the next tick retries it.
+        // The sweep already settled the record, so it is out of the active list
+        // and the next tick would not look at it again. A copy on disk is what
+        // keeps a failed write from losing the report: the parked retry picks it
+        // up, exactly as it does for a parent that was not there yet.
         recordTickProblem(scoped, 'assignment/delivery-failed', {
           assignmentId: record?.assignmentId ?? null,
           error: describeError(error),
         })
+        try {
+          hub.parkReport({ ...record, status: record.status, text: assignmentReportText(record), reason: 'delivery-failed' })
+        } catch (parkingError) {
+          recordTickProblem(scoped, 'assignment/repark-failed', {
+            assignmentId: record?.assignmentId ?? null,
+            error: describeError(parkingError),
+          })
+        }
       }
     }
   }

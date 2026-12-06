@@ -434,12 +434,14 @@ test('the live shared board partitions by its recorded repositories', async (t) 
       cpSync(file, join(home, 'workspaces', record.id || entry.name, 'workspace.json'))
     }
   }
-  const tooltrim = records.find(
-    (record) => record.path === join(homedir(), 'github_projects', 'tooltrim-goals'),
-  )
-  const director = records.find(
-    (record) => record.path === join(homedir(), 'github_projects', 'dsh-director'),
-  )
+  // A record names a checkout by path; the checkout may live under any prefix,
+  // so the last segment is what identifies the repository here.
+  const byRepo = (name) => records.find((record) => {
+    const parts = String(record.path ?? '').split(/[\\/]/).filter(Boolean)
+    return parts.at(-1) === name
+  })
+  const tooltrim = byRepo('tooltrim-goals')
+  const director = byRepo('dsh-director')
   if (!tooltrim || !director) {
     t.skip('the live records do not name both repositories')
     return

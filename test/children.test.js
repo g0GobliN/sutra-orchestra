@@ -414,6 +414,8 @@ test('a second outcome in a side file is carried into the main file, not destroy
     }) + '\n', 'utf8')
     // 0 adopted: the store kept the outcome the parent may already have read, and
     // this line is the second one. Nothing is overwritten either way.
+    // The assertion that matters is what the file holds: a 0 return alone would
+    // also be what a silently dropped line produces.
     assert.equal(hub.adoptLegacyParkedReports(), 0, 'the store already holds this assignment')
     assert.equal(existsSync(side), false, 'the carrier is removed once its line is in the main file')
     const kept = readFileSync(join(rootHome, 'undelivered', 'events.jsonl'), 'utf8')

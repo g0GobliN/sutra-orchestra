@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { existsSync, mkdirSync, writeFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { ASSIGNMENT_OUTCOMES, DEFAULT_CONFIG, resolveHome } from './lib/core.js'
 import { WorkspaceHub, createCompanyFacade } from './lib/hub.js'
@@ -1020,19 +1020,42 @@ export function apply(ctx, config = {}) {
     // store keeps refusing is not retried by that alone: it stays written down,
     // and the operator sees it in the refusal event.
     let stamp = null
+    const undelivered = join(hub.root, 'undelivered')
     try {
-      const info = statSync(join(hub.root, 'undelivered', 'events.jsonl'))
-      // Size and time together: a coarse filesystem clock can leave the time
-      // unchanged while a line was appended. Both are kept as numbers: comparing
-      // "999999999.5:10" with "1000000000.1:5" as text would call the later file
-      // older and stop reading it.
-      stamp = { mtimeMs: info.mtimeMs, size: info.size }
+      const files = [join(undelivered, 'events.jsonl')]
+      // A line written beside the file while a pass held the lease belongs to the
+      // same migration, and it does not change the main file — so a stamp taken
+      // from the main file alone would call the pass done and never read it.
+      try {
+        for (const name of readdirSync(undelivered)) if (/^events\..+\.jsonl$/.test(name)) files.push(join(undelivered, name))
+      } catch {
+        // An unreadable directory adds nothing here; adoption reports the loss.
+      }
+      const stamps = []
+      for (const file of files) {
+        const info = statSync(file)
+        // Size and time together: a coarse filesystem clock can leave the time
+        // unchanged while a line was appended. Both are kept as numbers: comparing
+        // "999999999.5:10" with "1000000000.1:5" as text would call the later file
+        // older and stop reading it.
+        stamps.push({ mtimeMs: info.mtimeMs, size: info.size })
+      }
+      stamp = stamps
     } catch {
       return 0
     }
+    // Compared against every file the pass read: one more file, or one file past
+    // the size this pass saw, is a change worth another pass.
     if (legacyAdoptedAt) {
-      if (stamp.mtimeMs < legacyAdoptedAt.mtimeMs) return 0
-      if (stamp.mtimeMs === legacyAdoptedAt.mtimeMs && stamp.size <= legacyAdoptedAt.size) return 0
+      const same = stamp.length === legacyAdoptedAt.length
+        && stamp.every((one, index) => {
+          const prev = legacyAdoptedAt[index]
+          if (!prev) return false
+          if (one.mtimeMs > prev.mtimeMs) return false
+          if (one.mtimeMs < prev.mtimeMs) return true
+          return one.size <= prev.size
+        })
+      if (same) return 0
     }
     try {
       const adopted = hub.adoptLegacyParkedReports()

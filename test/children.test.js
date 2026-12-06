@@ -777,9 +777,9 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
 
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(attempts, 1, 'the parent receives the report once')
-  const undroppable = storeEvents(h.home).filter(event => event.type === 'report/undroppable')
-  assert.equal(undroppable.length, 1, 'the failed unlink is named')
-  assert.match(undroppable[0].data.error, /read-only/)
+  // The failed unlink is not a line per minute: the copy took its mark and the
+  // next step clears it, so the store would only repeat itself.
+  assert.equal(storeEvents(h.home).filter(event => event.type === 'report/undroppable').length, 0)
 
   // The copy is still on disk but marked delivered, so it leaves the retry
   // queue — not for the next tick, and not for the one after that.
@@ -849,6 +849,32 @@ test('a copy that cannot even be marked is still not delivered twice', async t =
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(attempts, 1, 'and the durable mark takes over')
   assert.equal(hub.parkedReports().length, 0, 'the queue is empty once the mark lands')
+
+  // The remembered copy must also be settled while the queue itself cannot be
+  // read: its file is still there, and a restart during the outage would hand
+  // the parent the report a second time.
+  const second = hub.get(placementOf(h.workspace))
+  const other = second.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...other, status: 'COMPLETED', text: 'held through an outage' })
+  hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
+  hub.markParkedReportDelivered = () => { throw new Error('the parked file cannot be rewritten') }
+  const before = attempts
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(attempts - before, 1, 'the second copy is delivered once')
+
+  // Marking works again, but the queue cannot be listed this tick.
+  hub.dropParkedReport = drop
+  hub.markParkedReportDelivered = mark
+  const listParked = hub.parkedReports
+  hub.parkedReports = () => { throw new Error('the parked directory is unreadable') }
+  assert.doesNotThrow(() => tick(h, 1))
+  hub.parkedReports = listParked
+  assert.equal(
+    hub.parkedReports().length,
+    0,
+    'the held copy was settled during the outage, so a restart cannot duplicate it',
+  )
+  assert.equal(hub.deliveredParkedReports().length, 0, 'nothing is left waiting for a purge')
 })
 
 test('a drop that succeeds is not recorded as a failure', async t => {

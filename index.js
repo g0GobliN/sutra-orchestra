@@ -1146,6 +1146,11 @@ export function apply(ctx, config = {}) {
       // The naming ledger is left alone: clearing it would name every report
       // again once the list is readable, and the normal prune removes the ids
       // of reports that left the queue during the outage on that same tick.
+      //
+      // The copies held in memory are not waiting on that list: each one is a
+      // file of its own, and a restart during the outage would not know the
+      // parent already has it. They are settled before the tick gives up.
+      settleDeliveredParked()
       return
     }
     // Anyone may deliver a copy (a request path, another host), so the memory of
@@ -1171,22 +1176,7 @@ export function apply(ctx, config = {}) {
       }
     }
 
-    // A copy held back only by this process owes its file the durable mark: a
-    // restart would not know the parent already has it. Retry that write every
-    // tick, and forget the id once the file carries the mark or is gone.
-    for (const assignmentId of deliveredParked) {
-      try {
-        // The marker is retried first, so a copy that can be marked keeps the
-        // record a restart needs. It is removed either way: an unparseable file
-        // cannot take a mark, and removing it reaches the same end state — the
-        // parent has the report and no copy of it remains.
-        hub.markParkedReportDelivered(assignmentId)
-        hub.dropParkedReport(assignmentId)
-        deliveredParked.delete(assignmentId)
-      } catch {
-        // Still unwritable: keeping the id is what stops a second delivery.
-      }
-    }
+    settleDeliveredParked()
 
     // A copy whose unlink failed is out of the queue but still on disk. Its
     // content is bookkeeping — the delivery is recorded in `reports/` and the
@@ -1215,6 +1205,29 @@ export function apply(ctx, config = {}) {
       hub.purgeDeliveredParkedReports()
     } catch (error) {
       recordTickProblem(null, 'tick/purge-failed', { error: describeError(error) })
+    }
+  }
+
+  /**
+   * Give every copy held in memory its durable mark, then clear it away. A copy
+   * lands here when both the unlink and the marker failed, so this process is
+   * the only record that the parent already has the report and a restart would
+   * hand it over again. Each file is touched on its own, so one unreadable file
+   * or directory cannot stop the others.
+   */
+  function settleDeliveredParked() {
+    for (const assignmentId of deliveredParked) {
+      try {
+        // The marker is retried first, so a copy that can be marked keeps the
+        // record a restart needs. It is removed either way: a file that cannot
+        // be parsed cannot take a mark, and removing it reaches the same end
+        // state — the parent has the report and no copy of it remains.
+        hub.markParkedReportDelivered(assignmentId)
+        hub.dropParkedReport(assignmentId)
+        deliveredParked.delete(assignmentId)
+      } catch {
+        // Still unwritable: keeping the id is what stops a second delivery.
+      }
     }
   }
 
@@ -1311,10 +1324,9 @@ export function apply(ctx, config = {}) {
             markingError: describeError(markingError),
           })
         }
-        recordTickProblem(scoped, 'report/undroppable', {
-          assignmentId: report.assignmentId,
-          error: describeError(error),
-        })
+        // The file is now marked, so it is out of the retry queue and the next
+        // step clears it. Naming the failed unlink here would print the same
+        // line every minute for a copy that is already in the right state.
       }
       parkNoted.delete(report.assignmentId)
     }

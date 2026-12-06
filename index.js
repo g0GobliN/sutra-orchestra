@@ -1170,10 +1170,11 @@ export function apply(ctx, config = {}) {
         // Absence was never proof of delivery, so the copy is only archived when
         // the ledger still has nothing to say about it at the end of the grace.
         const late = scoped.assignmentById(report.assignmentId)
-        // A record that appeared (delivered or not) is handled by the normal
-        // path. A ledger with nothing to say is not proof of delivery either, so
-        // the copy stays where an operator can still act on it.
-        if (!late || !late.deliveredAt) continue
+        // A record that appeared without a delivery is handled by the normal
+        // path below. A ledger that still has nothing to say has had its hour:
+        // the copy is archived with its reason and named, so the loop ends with
+        // an operator able to act instead of a report retried forever.
+        if (late && !late.deliveredAt) continue
         hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
         scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue

@@ -1009,6 +1009,14 @@ export function apply(ctx, config = {}) {
   // is built once, outside the tick, because a set rebuilt inside it would
   // forget what it had already said.
   const parkNoted = new Set()
+  // Reported entries moved here before the tick starts handing reports over. The
+  // rewrite replaces the legacy file whole, so it must not run while a delivery
+  // is appending to it.
+  try {
+    hub.adoptLegacyParkedReports()
+  } catch (error) {
+    hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
+  }
   // When a copy was first seen without a ledger record. It has to outlive one
   // tick, or the grace period below could never elapse.
   const missingSince = new Map()
@@ -1092,7 +1100,7 @@ export function apply(ctx, config = {}) {
         if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
         missingSince.delete(report.assignmentId)
         hub.archiveParkedReport(report.assignmentId, 'no-workspace')
-        scoped.logEvent('report/orphaned', {
+        hub.logEvent('report/orphaned', {
           assignmentId: report.assignmentId,
           reason: 'the parent session never resolved to a workspace',
         }, 'controller')
@@ -1135,7 +1143,14 @@ export function apply(ctx, config = {}) {
       // Identity and delivery come from the record; every outcome field stays
       // the child's own words. The record may have been trimmed or moved on,
       // so it is the weaker source for anything the report already says.
-      const outcome = { ...record, ...report, assignmentId: record.assignmentId ?? report.assignmentId }
+      const outcome = {
+        ...record,
+        ...report,
+        assignmentId: record.assignmentId ?? report.assignmentId,
+        parentSessionId: record.parentSessionId ?? report.parentSessionId,
+        workspaceId: record.workspaceId ?? report.workspaceId,
+        deliveredAt: record.deliveredAt,
+      }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

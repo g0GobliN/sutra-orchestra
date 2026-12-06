@@ -322,6 +322,8 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
       JSON.stringify({ event: 'child/report', payload: { assignmentId: 'assign_old', parentSessionId: 'sess-old', status: 'COMPLETED' } }),
       JSON.stringify({ event: 'board/event', payload: { whatever: true } }),
     ].join('\n') + '\n', 'utf8')
+    // Adoption is a startup step, not a side effect of listing the store.
+    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the old line was adopted once')
     const reports = hub.parkedReports()
     assert.equal(reports.length, 1, 'the old child report reached the store')
     assert.equal(reports[0].assignmentId, 'assign_old')
@@ -343,13 +345,20 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
       JSON.stringify({ event: 'child/report', payload: { assignmentId: 'assign_old', parentSessionId: 'sess-old', status: 'FAILED' } }),
     ].join('\n') + '\n', 'utf8')
     const reopened = new WorkspaceHub({ root: rootHome })
+    reopened.adoptLegacyParkedReports()
     assert.equal(reopened.parkedReports().length, 1, 'the same root still holds exactly one report')
     assert.match(readFileSync(legacy, 'utf8'), /assign_old/, 'a disagreeing line is kept, never dropped')
     // One copy, and it is the outcome that was actually delivered: a second
     // outcome for the same assignment must not overwrite the first silently.
     const kept = readdirSync(join(rootHome, 'reports', 'parked')).filter(name => name.startsWith('assign_old'))
     assert.deepEqual(kept, ['assign_old.json'], 'the disagreeing line did not become a second copy')
-    assert.equal(JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8')).status, 'COMPLETED')
+    let after = null
+    try {
+      after = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8'))
+    } catch (error) {
+      assert.fail(`the kept report is unreadable: ${error.message}`)
+    }
+    assert.equal(after.status, 'COMPLETED')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

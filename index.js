@@ -1143,8 +1143,8 @@ export function apply(ctx, config = {}) {
       // would throw out of the very catch that exists to contain that failure.
       // The prune of the next readable tick does the forgetting.
       // The naming ledger is left alone: clearing it would name every report
-      // again once the list is readable, and the normal prune removes the ids
-      // of reports that left the queue during the outage on that same tick.
+      // again once the list is readable. Ids of reports that left the queue
+      // during the outage are pruned by the first tick that can read the list.
       //
       // The copies held in memory are not waiting on that list: each one is a
       // file of its own, and a restart during the outage would not know the
@@ -1221,14 +1221,11 @@ export function apply(ctx, config = {}) {
   function settleDeliveredParked() {
     for (const assignmentId of deliveredParked) {
       try {
-        // The marker is retried first, so a copy that can be marked keeps the
-        // record a restart needs. It is removed either way: a file that cannot
-        // be parsed cannot take a mark, and removing it reaches the same end
-        // state — the parent has the report and no copy of it remains.
-        //
-        // The id is forgotten only when the file is really gone. A drop that
-        // reports failure leaves the copy in place, and forgetting it there
-        // would let the next tick hand the report over a second time.
+        // The marker is retried first: a copy that can be marked keeps the
+        // record a restart needs, which is the whole point of settling it. It is
+        // removed either way — the parent already has the report, so the file is
+        // bookkeeping, and a file that cannot be parsed can never be marked. What
+        // must not happen is forgetting the id while the file is still there.
         hub.markParkedReportDelivered(assignmentId)
         if (hub.dropParkedReport(assignmentId) === false) continue
         if (hub.hasParkedReport(assignmentId)) continue
@@ -1308,6 +1305,8 @@ export function apply(ctx, config = {}) {
         return null
       }
     })
+    // A refusal needs no re-parking: the copy was never removed, so it is still
+    // where the next tick looks for it. Only a delivered report loses its copy.
     if (delivered?.ok) {
       // The parent has the report; the file is only bookkeeping now. A failed
       // unlink must not turn a delivered report into a second delivery, so the

@@ -500,6 +500,8 @@ test('a failed delivery leaves the parked copy in place so the next tick retries
 
   // With the parent placeable again, a refusal and a throwing retry both
   // exercise the same rule: the copy survives.
+  // The fixture wrote this file a few assertions ago; reading it back is the
+  // restore step, so a throw here means the fixture is broken, not the tick.
   writeJson(sessionFile, JSON.parse(saved))
   const misplaced = hub.parkedReports()[0]
   hub.deliverReport = function refusing() {
@@ -698,6 +700,26 @@ test('an unexpected ticker error is caught and logged instead of killing the hos
   const failed = hubEvents(h.rootHome).filter(event => event.type === 'tick/failed')
   assert.equal(failed.length, 1)
   assert.match(failed[0].data.error, /vanished mid-tick/)
+})
+
+test('a refusal that parks nothing keeps the copy for the next tick', async t => {
+  const h = tickingHarness(t)
+  const { hub } = h
+  const parent = 'session-tick-bare-refusal'
+  const { started } = await spawnChild(h, parent)
+  const store = hub.get(placementOf(h.workspace))
+  const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...record, status: 'COMPLETED', text: 'refused without re-parking' })
+
+  let attempts = 0
+  hub.deliverReport = () => {
+    attempts += 1
+    return { ok: false, placed: false, parked: false, reason: 'invalid-report' }
+  }
+
+  assert.doesNotThrow(() => tick(h, 2))
+  assert.equal(attempts, 2, 'the tick keeps trying a copy it could not place')
+  assert.equal(hub.parkedReports().length, 1, 'the copy is still there for the tick after that')
 })
 
 test('a delivered copy whose file cannot be read is not delivered again', async t => {

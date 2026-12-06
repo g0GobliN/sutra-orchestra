@@ -1155,9 +1155,11 @@ export function apply(ctx, config = {}) {
       // Without the list there is nothing to retry, but the tick still ends
       // cleanly and the durable copies stay where they are.
       recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
-      // The retry queue is unknown, so nothing can be filtered this tick; the
-      // last-resort ledger is cleared by the prune of the next readable one.
-      if (deliveredParked.size > 0 && hub.deliveredParkedReports().length === 0) deliveredParked.clear()
+      // The retry queue is unknown, so nothing can be filtered this tick. A
+      // ledger id may only be forgotten against a list that was actually read,
+      // and this reader shares the directory that just failed: asking it here
+      // would throw out of the very catch that exists to contain that failure.
+      // The prune of the next readable tick does the forgetting.
       // The naming ledger is left alone: clearing it would name every report
       // again once the list is readable, and the normal prune removes the ids
       // of reports that left the queue during the outage on that same tick.
@@ -1191,7 +1193,14 @@ export function apply(ctx, config = {}) {
     // tick, and forget the id once the file carries the mark or is gone.
     for (const assignmentId of deliveredParked) {
       try {
-        hub.markParkedReportDelivered(assignmentId)
+        // A missing file needs no mark and no unlink: the copy is gone, which is
+        // the same state a successful mark reaches, so the id is finished with.
+        // The reconcile above usually forgets such an id first, so this branch is
+        // a guard against a file vanishing between those two steps.
+        if (!hub.markParkedReportDelivered(assignmentId)) {
+          deliveredParked.delete(assignmentId)
+          continue
+        }
         hub.dropParkedReport(assignmentId)
         deliveredParked.delete(assignmentId)
       } catch {
@@ -1203,7 +1212,6 @@ export function apply(ctx, config = {}) {
     // content is bookkeeping — the delivery is recorded in `reports/` and the
     // event log — so it is cleared here rather than left to pile up.
     try {
-      hub.purgeDeliveredParkedReports()
       // The last-resort ledger may forget an id only once its file is gone:
       // clearing it wholesale would let a copy whose mark could not be written
       // be handed over a second time. The two readers together cover every file
@@ -1217,6 +1225,9 @@ export function apply(ctx, config = {}) {
           if (!onDisk.has(assignmentId)) deliveredParked.delete(assignmentId)
         }
       }
+      // The reconcile above runs first so a copy another host marked mid-tick is
+      // still visible to it; only then are the marked copies swept.
+      hub.purgeDeliveredParkedReports()
     } catch (error) {
       recordTickProblem(null, 'tick/purge-failed', { error: describeError(error) })
     }

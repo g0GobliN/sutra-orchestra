@@ -1047,12 +1047,20 @@ export function apply(ctx, config = {}) {
    */
   const uptimeMs = () => Math.round(performance.now())
   let startedAt = 0
+  /**
+   * Which run owns the guard, so a `finally` only clears the guard it took.
+   * The tick is synchronous, so a later run cannot start while an earlier one
+   * is still on the stack and the two can never actually meet; this is
+   * insurance for the day a tick awaits something. No test covers it, because
+   * with the tick synchronous the bad outcome is unreachable.
+   */
+  let tickGeneration = 0
   const livenessTick = setInterval(() => {
     if (ticking) {
       // A tick that never returns would otherwise skip for the life of the
       // process, and every workspace would stop being renewed. After two
-      // intervals the guard is treated as stuck and released; the slow tick may
-      // still be running, which is preferable to silence.
+      // intervals the guard is written off so the next interval can run; this
+      // callback only releases it and never starts a second body of its own.
       const waited = uptimeMs() - startedAt
       if (waited < STUCK_TICK_MS) {
         recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running', waitedMs: waited })
@@ -1060,16 +1068,19 @@ export function apply(ctx, config = {}) {
       }
       recordTickProblem(null, 'tick/stuck', { reason: 'a tick outlived two intervals and was released', waitedMs: waited })
       ticking = false
+      return
     }
     ticking = true
     startedAt = uptimeMs()
+    const run = ++tickGeneration
     try {
       runLivenessTick()
     } catch (error) {
       // Last resort: an error this far up would otherwise kill the process.
       recordTickProblem(null, 'tick/failed', { error: describeError(error) })
     } finally {
-      ticking = false
+      // Only the run that still owns the guard may release it.
+      if (run === tickGeneration) ticking = false
     }
   }, 60 * 1000)
 
@@ -1138,11 +1149,14 @@ export function apply(ctx, config = {}) {
     // Anyone may deliver a copy (a request path, another host), so the memory of
     // what has already been named is pruned against what is still on disk: an id
     // that left the queue is forgotten, and can be named again if it returns.
-    // A copy whose unlink failed is still on disk but already delivered; the
-    // next tick must not hand the parent the same report twice.
-    const settled = parked.filter(report => deliveredParked.has(report.assignmentId))
-    for (const report of settled) deliveredParked.delete(report.assignmentId)
-    const retryable = parked.filter(report => !settled.includes(report))
+    // A copy whose unlink failed is still on disk but already delivered, so it
+    // leaves the retry queue until its file is gone. Forgetting it while the
+    // file is still there would hand the parent the same report again.
+    const onDisk = new Set(parked.map(report => report.assignmentId))
+    for (const assignmentId of deliveredParked) {
+      if (!onDisk.has(assignmentId)) deliveredParked.delete(assignmentId)
+    }
+    const retryable = parked.filter(report => !deliveredParked.has(report.assignmentId))
     const stillParked = new Set(retryable.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
     // Bounded by the queue, always: an id this tick drops is forgotten here, and

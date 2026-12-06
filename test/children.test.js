@@ -674,6 +674,14 @@ test('a tick that outlives two intervals releases the guard instead of skipping 
   assert.equal(reentered, 1, 'the timer did fire while the tick was still open')
   const stuck = hubEvents(h.rootHome).filter(event => event.type === 'tick/stuck')
   assert.equal(stuck.length, 1, 'a stuck guard is released and named')
+  // Releasing the guard must not run a second body of its own: a third tick has
+  // to find the guard free, which it only does if the release left it free.
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(
+    hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped').length,
+    0,
+    'the released guard is free for the next tick',
+  )
   const skipped = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped')
   assert.equal(skipped.length, 0, 'a timeout is not reported as an ordinary overlap')
   assert.equal(hub.parkedReports().length, 0, 'the tick ran against a real workspace')
@@ -739,9 +747,10 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
   assert.equal(undroppable.length, 1, 'the failed unlink is named')
   assert.match(undroppable[0].data.error, /read-only/)
 
-  // The copy is still on disk, and the next tick must not hand it over again.
+  // The copy is still on disk, and no later tick may hand it over again — not
+  // the next one, and not the one after that.
   assert.equal(hub.parkedReports().length, 1, 'the file is still there')
-  assert.doesNotThrow(() => tick(h, 1))
+  assert.doesNotThrow(() => tick(h, 3))
   assert.equal(attempts, 1, 'a delivered report is never delivered a second time')
 })
 

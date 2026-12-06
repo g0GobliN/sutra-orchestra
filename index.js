@@ -1012,10 +1012,17 @@ export function apply(ctx, config = {}) {
   // Reported entries moved here before the tick starts handing reports over. The
   // rewrite replaces the legacy file whole, so it must not run while a delivery
   // is appending to it.
+  let legacyAdopted = false
   function adoptLegacyReports() {
+    // Once per process. `parkUndelivered` writes a child report straight to the
+    // store now, so nothing new can appear in the legacy file behind this call;
+    // repeating it would only re-report the same kept line every minute.
+    if (legacyAdopted) return 0
     try {
+      legacyAdopted = true
       return hub.adoptLegacyParkedReports()
     } catch (error) {
+      legacyAdopted = false
       hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
       return 0
     }
@@ -1133,7 +1140,7 @@ export function apply(ctx, config = {}) {
       // itself stays the parked payload — it was written when the child ended,
       // and the ledger record may since have been trimmed.
       const record = scoped.assignmentById(report.assignmentId)
-      if (record?.deliveredAt) {
+      if (record?.deliveredAt && record.live !== false) {
         hub.dropParkedReport(report.assignmentId)
         parkNoted.delete(report.assignmentId)
         for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
@@ -1160,7 +1167,10 @@ export function apply(ctx, config = {}) {
         // Absence was never proof of delivery, so the copy is only archived when
         // the ledger still has nothing to say about it at the end of the grace.
         const late = scoped.assignmentById(report.assignmentId)
-        if (late && !late.deliveredAt) continue
+        // A record that appeared (delivered or not) is handled by the normal
+        // path. A ledger with nothing to say is not proof of delivery either, so
+        // the copy stays where an operator can still act on it.
+        if (!late || !late.deliveredAt) continue
         hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
         scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue

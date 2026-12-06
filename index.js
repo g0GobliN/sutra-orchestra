@@ -1019,8 +1019,11 @@ export function apply(ctx, config = {}) {
     // repeating it would only re-report the same kept line every minute.
     if (legacyAdopted) return 0
     try {
-      legacyAdopted = true
-      return hub.adoptLegacyParkedReports()
+      const adopted = hub.adoptLegacyParkedReports()
+      // `null` means another process holds the migration: that is not "done",
+      // and this process must try again on its next tick.
+      legacyAdopted = adopted !== null
+      return adopted ?? 0
     } catch (error) {
       legacyAdopted = false
       hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
@@ -1140,7 +1143,7 @@ export function apply(ctx, config = {}) {
       // itself stays the parked payload — it was written when the child ended,
       // and the ledger record may since have been trimmed.
       const record = scoped.assignmentById(report.assignmentId)
-      if (record?.deliveredAt && record.live !== false) {
+      if (record?.deliveredAt && record.live === true) {
         hub.dropParkedReport(report.assignmentId)
         parkNoted.delete(report.assignmentId)
         for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)

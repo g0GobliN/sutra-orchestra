@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
@@ -366,6 +366,25 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     // store would not take it, which is the difference between kept and ignored.
     assert.match(readFileSync(join(rootHome, 'events.jsonl'), 'utf8'), /report\/adopt-refused/, 'the kept line is reported')
     assert.match(readFileSync(legacy, 'utf8'), /"status":"FAILED"/, 'the kept line survives a third adoption')
+  } finally {
+    rmSync(rootHome, { recursive: true, force: true })
+  }
+})
+
+test('a migration another process is running reports itself as busy, not as done', () => {
+  const rootHome = mkdtempSync(join(tmpdir(), 'director-adopt-busy-'))
+  try {
+    const hub = new WorkspaceHub({ root: rootHome })
+    mkdirSync(join(rootHome, 'undelivered'), { recursive: true })
+    writeFileSync(join(rootHome, 'undelivered', 'events.jsonl'),
+      JSON.stringify({ event: 'child/report', payload: { assignmentId: 'assign_busy', status: 'COMPLETED' } }) + '\n', 'utf8')
+    // Another live process holds the lease this host can see.
+    writeFileSync(join(rootHome, 'undelivered', '.adopt'), `${hostname()} ${process.pid} ${Date.now()}`, 'utf8')
+    assert.equal(hub.adoptLegacyParkedReports(), null, 'a busy migration is not a finished one')
+    assert.equal(hub.parkedReports().length, 0, 'nothing was adopted while the lease was held')
+    // The holder releases, and the next attempt finishes the job.
+    rmSync(join(rootHome, 'undelivered', '.adopt'), { force: true })
+    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the next attempt adopts the line')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

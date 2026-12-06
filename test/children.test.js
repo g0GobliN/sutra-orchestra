@@ -427,6 +427,27 @@ test('a second outcome in a side file is carried into the main file, not destroy
   }
 })
 
+test('one unreadable side file does not take the readable ones with it', () => {
+  const rootHome = mkdtempSync(join(tmpdir(), 'director-side-partial-'))
+  try {
+    const hub = new WorkspaceHub({ root: rootHome })
+    mkdirSync(join(rootHome, 'undelivered'), { recursive: true })
+    writeFileSync(join(rootHome, 'undelivered', 'events.jsonl'), '', 'utf8')
+    writeFileSync(join(rootHome, 'undelivered', 'events.1111.jsonl'), JSON.stringify({
+      event: 'child/report',
+      payload: { assignmentId: 'assign_good', parentSessionId: 'sess-good', status: 'COMPLETED' },
+    }) + '\n', 'utf8')
+    // A directory named like a carrier cannot be read as a file; the readable one
+    // beside it must still be adopted.
+    mkdirSync(join(rootHome, 'undelivered', 'events.2222.jsonl'))
+    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the readable carrier was adopted')
+    assert.equal(existsSync(join(rootHome, 'undelivered', 'events.1111.jsonl')), false)
+    assert.equal(existsSync(join(rootHome, 'undelivered', 'events.2222.jsonl')), true, 'the unreadable carrier stays')
+  } finally {
+    rmSync(rootHome, { recursive: true, force: true })
+  }
+})
+
 test('a migration another process is running reports itself as busy, not as done', () => {
   const rootHome = mkdtempSync(join(tmpdir(), 'director-adopt-busy-'))
   try {

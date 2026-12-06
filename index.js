@@ -1102,7 +1102,7 @@ export function apply(ctx, config = {}) {
     // other path can speak again if it comes back.
     const parkedIds = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!parkedIds.has(assignmentId)) parkNoted.delete(assignmentId)
-    for (const assignmentId of missingSince.keys()) if (!parkedIds.has(assignmentId)) missingSince.delete(assignmentId)
+    for (const key of missingSince.keys()) if (!parkedIds.has(key.slice(0, key.lastIndexOf(':')))) missingSince.delete(key)
     for (const report of parked) {
       const placement = placementOf(report.parentSessionId)
       const scoped = placement ? hub.get(placement) : null
@@ -1113,10 +1113,11 @@ export function apply(ctx, config = {}) {
         // after the same grace an unplaceable report is archived beside the
         // ones whose ledger record never arrived.
         parkUnplaceable(report)
-        const firstSeen = missingSince.get(report.assignmentId) ?? Date.now()
-        missingSince.set(report.assignmentId, firstSeen)
+        const waitKey = `${report.assignmentId}:no-workspace`
+        const firstSeen = missingSince.get(waitKey) ?? Date.now()
+        missingSince.set(waitKey, firstSeen)
         if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
-        missingSince.delete(report.assignmentId)
+        missingSince.delete(waitKey)
         hub.archiveParkedReport(report.assignmentId, 'no-workspace')
         hub.logEvent('report/orphaned', {
           assignmentId: report.assignmentId,
@@ -1134,6 +1135,7 @@ export function apply(ctx, config = {}) {
       if (record?.deliveredAt) {
         hub.dropParkedReport(report.assignmentId)
         parkNoted.delete(report.assignmentId)
+        for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
         scoped.logEvent('report/duplicate', {
           assignmentId: report.assignmentId,
           deliveredAt: record.deliveredAt,
@@ -1145,14 +1147,15 @@ export function apply(ctx, config = {}) {
         // record yet, and a ledger is trimmed. The copy waits out a grace period
         // first; only then does it leave the loop, and even then its bytes are
         // kept for an operator instead of being dropped.
-        const firstSeen = missingSince.get(report.assignmentId) ?? Date.now()
-        missingSince.set(report.assignmentId, firstSeen)
+        const waitKey = `${report.assignmentId}:no-record`
+        const firstSeen = missingSince.get(waitKey) ?? Date.now()
+        missingSince.set(waitKey, firstSeen)
         if (!parkNoted.has(report.assignmentId)) {
           parkNoted.add(report.assignmentId)
           scoped.logEvent('report/no-record', { assignmentId: report.assignmentId, reason: 'the ledger holds no assignment for this report yet' }, 'controller')
         }
         if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
-        missingSince.delete(report.assignmentId)
+        missingSince.delete(waitKey)
         hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
         scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue

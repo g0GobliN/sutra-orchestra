@@ -1065,8 +1065,10 @@ export function apply(ctx, config = {}) {
     // mutation that removes a delivered copy happens after that scope closes:
     // the parked store belongs to the hub, not to a company.
     const parked = hub.parkedReports()
-    const stillParked = new Set(parked.map(report => report.assignmentId))
-    for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
+    // `parkNoted` remembers what this process has already named, so it is pruned
+    // per report rather than per tick: a copy delivered (or cleaned up) by any
+    // other path must be able to speak again if it comes back.
+    for (const assignmentId of parkNoted) if (!parked.some(report => report.assignmentId === assignmentId)) parkNoted.delete(assignmentId)
     for (const report of parked) {
       const placement = placementOf(report.parentSessionId)
       const scoped = placement ? hub.get(placement) : null
@@ -1077,6 +1079,11 @@ export function apply(ctx, config = {}) {
         parkUnplaceable(report)
         continue
       }
+      // The parked copy carries the assignment id, not the ledger record: a
+      // later tick may have settled the same assignment, and only the ledger
+      // knows whether this report still belongs to the workspace that parked
+      // it. Reading it here also proves the report is not stale.
+      const record = scoped.assignmentById(report.assignmentId) ?? report
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.
@@ -1084,7 +1091,7 @@ export function apply(ctx, config = {}) {
         // report again by itself when the parent cannot be placed or the
         // workspace disagrees; any other refusal leaves the copy where it is.
         try {
-          return deliverAssignment(report)
+          return deliverAssignment(record)
         } catch (error) {
           // Logging must not abort the tick: a throw here would skip every
           // remaining parked report.

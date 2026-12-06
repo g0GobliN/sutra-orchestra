@@ -5,7 +5,7 @@
  * originating session, distinct per ending, and durable across a restart.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, unlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -310,6 +310,27 @@ test('a parent that cannot be placed parks the report instead of dropping it', a
   assert.equal(parked[0].status, 'COMPLETED')
   assert.equal(parked[0].parentSessionId, parent)
   assert.ok(parked[0].reason, 'the parked report says why it could not be placed')
+})
+
+test('a report parked before there was a store is adopted, not orphaned', () => {
+  const rootHome = mkdtempSync(join(tmpdir(), 'director-adopt-'))
+  try {
+    const hub = new WorkspaceHub({ root: rootHome })
+    mkdirSync(join(rootHome, 'undelivered'), { recursive: true })
+    const legacy = join(rootHome, 'undelivered', 'events.jsonl')
+    writeFileSync(legacy, [
+      JSON.stringify({ event: 'child/report', payload: { assignmentId: 'assign_old', parentSessionId: 'sess-old', status: 'COMPLETED' } }),
+      JSON.stringify({ event: 'board/event', payload: { whatever: true } }),
+    ].join('\n') + '\n', 'utf8')
+    const reports = hub.parkedReports()
+    assert.equal(reports.length, 1, 'the old child report reached the store')
+    assert.equal(reports[0].assignmentId, 'assign_old')
+    const left = readFileSync(legacy, 'utf8')
+    assert.match(left, /board\/event/, 'the unrelated event is still parked')
+    assert.doesNotMatch(left, /child\/report/, 'an adopted event cannot be replayed twice')
+  } finally {
+    rmSync(rootHome, { recursive: true, force: true })
+  }
 })
 
 test('a restart re-opens the same home, still knows the assignment and never duplicates its report', async () => {

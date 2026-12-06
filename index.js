@@ -1029,11 +1029,17 @@ export function apply(ctx, config = {}) {
   function parkUnplaceable(report) {
     if (parkNoted.has(report.assignmentId)) return
     parkNoted.add(report.assignmentId)
-    hub.logEvent('report/unplaceable', {
-      assignmentId: report.assignmentId,
-      parentSessionId: report.parentSessionId,
-      reason: 'the hub knows no workspace for the parent session',
-    })
+    // Naming the report is a courtesy, not the delivery: a store that cannot
+    // take the event must not abort the pass for every other report.
+    try {
+      hub.logEvent('report/unplaceable', {
+        assignmentId: report.assignmentId,
+        parentSessionId: report.parentSessionId,
+        reason: 'the hub knows no workspace for the parent session',
+      })
+    } catch (error) {
+      hub.logEvent('report/unplaceable-log-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'plugin')
+    }
   }
 
   // Not every host emits `subagent/progress`, so a running worker can look

@@ -336,6 +336,15 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     const left = readFileSync(legacy, 'utf8')
     assert.match(left, /board\/event/, 'the unrelated event is still parked')
     assert.doesNotMatch(left, /child\/report/, 'an adopted event cannot be replayed twice')
+    // A second process opening the same store must not adopt the same line
+    // again, and a legacy line that disagrees with the copy on disk is a second
+    // outcome rather than a duplicate of the first.
+    writeFileSync(legacy, [
+      JSON.stringify({ event: 'child/report', payload: { assignmentId: 'assign_old', parentSessionId: 'sess-old', status: 'FAILED' } }),
+    ].join('\n') + '\n', 'utf8')
+    const reopened = new WorkspaceHub({ root: rootHome })
+    assert.equal(reopened.parkedReports().length, 1, 'the same root still holds exactly one report')
+    assert.match(readFileSync(legacy, 'utf8'), /assign_old/, 'a disagreeing line is kept, never dropped')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

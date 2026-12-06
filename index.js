@@ -1096,7 +1096,16 @@ export function apply(ctx, config = {}) {
         }, 'controller')
         continue
       }
-      const outcome = record ? { ...record, ...report, workspaceId: record.workspaceId ?? report.workspaceId } : report
+      if (!record) {
+        // A record is removed from the ledger only after its report was
+        // delivered, so a copy with no record left behind is the remains of an
+        // earlier delivery, not an outcome waiting to be handed over.
+        hub.dropParkedReport(report.assignmentId)
+        parkNoted.delete(report.assignmentId)
+        scoped.logEvent('report/stale', { assignmentId: report.assignmentId, reason: 'the ledger holds no settled assignment for this report' }, 'controller')
+        continue
+      }
+      const outcome = { ...record, ...report, workspaceId: record.workspaceId ?? report.workspaceId }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.
@@ -1116,6 +1125,10 @@ export function apply(ctx, config = {}) {
       })
       if (delivered?.ok) {
         hub.dropParkedReport(report.assignmentId)
+        parkNoted.delete(report.assignmentId)
+      } else {
+        // The copy stays, so the next tick tries again; forgetting the name
+        // here is what lets a failure that outlives one tick be reported.
         parkNoted.delete(report.assignmentId)
       }
     }

@@ -1097,16 +1097,20 @@ export function apply(ctx, config = {}) {
         continue
       }
       if (!record) {
-        // Absence is not proof of delivery: a trimmed ledger drops records for
-        // many reasons. The copy stays, and an operator is told once that this
-        // outcome cannot be matched to an assignment.
+        // Absence is not proof of delivery, but a trimmed ledger will never name
+        // this assignment again either. The bytes are archived rather than
+        // dropped, so the retry loop stops rescanning a copy it cannot resolve
+        // while an operator can still read the outcome.
         if (!parkNoted.has(report.assignmentId)) {
           parkNoted.add(report.assignmentId)
+          hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
           scoped.logEvent('report/no-record', { assignmentId: report.assignmentId, reason: 'the ledger holds no assignment for this report' }, 'controller')
         }
         continue
       }
-      const outcome = { ...record, ...report, workspaceId: record.workspaceId ?? report.workspaceId }
+      // The ledger owns identity, the parked copy owns the outcome text. A field
+      // both carry resolves to the record, which is the newer of the two.
+      const outcome = { ...report, ...record, workspaceId: record.workspaceId ?? report.workspaceId, report: report.report ?? record.report, status: record.status }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

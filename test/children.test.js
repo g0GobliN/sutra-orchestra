@@ -352,13 +352,13 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     // outcome for the same assignment must not overwrite the first silently.
     const kept = readdirSync(join(rootHome, 'reports', 'parked')).filter(name => name.startsWith('assign_old'))
     assert.deepEqual(kept, ['assign_old.json'], 'the disagreeing line did not become a second copy')
-    let after = null
+    let keptCopy = null
     try {
-      after = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8'))
+      keptCopy = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8'))
     } catch (error) {
       assert.fail(`the kept report is unreadable: ${error.message}`)
     }
-    assert.equal(after.status, 'COMPLETED')
+    assert.equal(keptCopy.status, 'COMPLETED')
     // The kept line stays kept: adoption neither drops it nor rewrites the file
     // again on the next start.
     assert.equal(reopened.adoptLegacyParkedReports(), 0, 'the disagreeing line is not adopted on the first read')

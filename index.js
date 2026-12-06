@@ -1193,8 +1193,9 @@ export function apply(ctx, config = {}) {
         assignmentId: record.assignmentId ?? report.assignmentId,
         parentSessionId: record.parentSessionId ?? report.parentSessionId,
         workspaceId: record.workspaceId ?? report.workspaceId,
-        deliveredAt: record.deliveredAt,
       }
+      // A report that was never delivered must not look delivered.
+      if (record.deliveredAt) outcome.deliveredAt = record.deliveredAt
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

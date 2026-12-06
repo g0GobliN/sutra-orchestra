@@ -1161,10 +1161,9 @@ export function apply(ctx, config = {}) {
       // Without the list there is nothing to retry, but the tick still ends
       // cleanly and the durable copies stay where they are.
       recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
-      // The ledger cannot be pruned against a list that could not be read, but
-      // it must not survive the outage either: a report dropped while the list
-      // was unreadable would otherwise keep its id for the life of the process.
-      parkNoted.clear()
+      // The naming ledger is left alone: clearing it would name every report
+      // again once the list is readable, and the normal prune removes the ids
+      // of reports that left the queue during the outage on that same tick.
       return
     }
     // Anyone may deliver a copy (a request path, another host), so the memory of

@@ -1066,9 +1066,10 @@ export function apply(ctx, config = {}) {
     // the parked store belongs to the hub, not to a company.
     const parked = hub.parkedReports()
     // `parkNoted` remembers what this process has already named, so it is pruned
-    // per report rather than per tick: a copy delivered (or cleaned up) by any
-    // other path must be able to speak again if it comes back.
-    for (const assignmentId of parkNoted) if (!parked.some(report => report.assignmentId === assignmentId)) parkNoted.delete(assignmentId)
+    // against the copies still on disk: a copy delivered (or cleaned up) by any
+    // other path can speak again if it comes back.
+    const parkedIds = new Set(parked.map(report => report.assignmentId))
+    for (const assignmentId of parkNoted) if (!parkedIds.has(assignmentId)) parkNoted.delete(assignmentId)
     for (const report of parked) {
       const placement = placementOf(report.parentSessionId)
       const scoped = placement ? hub.get(placement) : null
@@ -1079,21 +1080,23 @@ export function apply(ctx, config = {}) {
         parkUnplaceable(report)
         continue
       }
-      // The parked copy carries the assignment id, not the ledger record: only
-      // the ledger says whether this report still belongs to a live assignment
-      // of the workspace that parked it. A copy whose assignment is gone is
-      // stale — delivering it would send an outcome twice — so it is dropped
-      // rather than delivered.
+      // The parked copy carries the assignment id, not the ledger record. Two
+      // things come from the ledger: whether this assignment is already
+      // delivered (a second report is a duplicate) and whether the workspace
+      // that parked the copy is the one this parent resolves to. The outcome
+      // itself stays the parked payload — it was written when the child ended,
+      // and the ledger record may since have been trimmed.
       const record = scoped.assignmentById(report.assignmentId)
-      if (!record) {
+      if (record?.deliveredAt) {
         hub.dropParkedReport(report.assignmentId)
         parkNoted.delete(report.assignmentId)
-        scoped.logEvent('report/stale', {
+        scoped.logEvent('report/duplicate', {
           assignmentId: report.assignmentId,
-          reason: 'the assignment ledger has no live record for this parked report',
+          deliveredAt: record.deliveredAt,
         }, 'controller')
         continue
       }
+      const outcome = record ? { ...record, ...report, workspaceId: record.workspaceId ?? report.workspaceId } : report
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.
@@ -1101,7 +1104,7 @@ export function apply(ctx, config = {}) {
         // report again by itself when the parent cannot be placed or the
         // workspace disagrees; any other refusal leaves the copy where it is.
         try {
-          return deliverAssignment(record)
+          return deliverAssignment(outcome)
         } catch (error) {
           // Logging must not abort the tick: a throw here would skip every
           // remaining parked report.

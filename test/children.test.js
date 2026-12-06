@@ -325,7 +325,12 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     const reports = hub.parkedReports()
     assert.equal(reports.length, 1, 'the old child report reached the store')
     assert.equal(reports[0].assignmentId, 'assign_old')
-    const stored = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8'))
+    let stored = null
+    try {
+      stored = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8'))
+    } catch (error) {
+      assert.fail(`the adopted report is unreadable: ${error.message}`)
+    }
     assert.equal(stored.status, 'COMPLETED', 'the adopted report kept what the event carried')
     assert.equal(hub.parkedReports().length, 1, 'a second read adopts nothing new')
     const left = readFileSync(legacy, 'utf8')

@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { ASSIGNMENT_OUTCOMES, DEFAULT_CONFIG, resolveHome } from './lib/core.js'
 import { WorkspaceHub, createCompanyFacade } from './lib/hub.js'
@@ -1004,6 +1004,101 @@ export function apply(ctx, config = {}) {
     if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
   })
 
+  // One line per parked report whose parent cannot be placed, so an operator
+  // sees it without the tick re-logging the same report every minute. The set
+  // is built once, outside the tick, because a set rebuilt inside it would
+  // forget what it had already said.
+  const parkNoted = new Set()
+  // Reported entries moved here before the tick starts handing reports over. The
+  // rewrite replaces the legacy file whole, so it must not run while a delivery
+  // is appending to it.
+  let legacyAdoptedAt = null
+  function adoptLegacyReports() {
+    // A line written after a pass — a store that refused a report falls back to
+    // this file — would otherwise sit unread until the next restart, so the pass
+    // runs again whenever the file has changed since it was last read. A line the
+    // store keeps refusing is not retried by that alone: it stays written down,
+    // and the operator sees it in the refusal event.
+    let stamp = null
+    const undelivered = join(hub.root, 'undelivered')
+    try {
+      const files = [join(undelivered, 'events.jsonl')]
+      // A line written beside the file while a pass held the lease belongs to the
+      // same migration, and it does not change the main file — so a stamp taken
+      // from the main file alone would call the pass done and never read it.
+      try {
+        for (const name of readdirSync(undelivered)) if (/^events\..+\.jsonl$/.test(name)) files.push(join(undelivered, name))
+      } catch {
+        // An unreadable directory adds nothing here; adoption reports the loss.
+      }
+      const stamps = []
+      for (const file of files) {
+        // One carrier another process removed between the listing and this read is
+        // not a reason to abandon the pass: it is no file at all, so it adds
+        // nothing to compare and the next listing decides again.
+        let info = null
+        try {
+          info = statSync(file)
+        } catch {
+          continue
+        }
+        // Size and time together: a coarse filesystem clock can leave the time
+        // unchanged while a line was appended. Both are kept as numbers: comparing
+        // "999999999.5:10" with "1000000000.1:5" as text would call the later file
+        // older and stop reading it.
+        stamps.push({ mtimeMs: info.mtimeMs, size: info.size })
+      }
+      stamp = stamps
+    } catch {
+      return 0
+    }
+    // Compared against every file the pass read: one more file, or one file past
+    // the size this pass saw, is a change worth another pass.
+    if (legacyAdoptedAt) {
+      // Any difference at all is a change worth reading: a file restored from a
+      // backup carries an older time, and its lines would otherwise wait forever.
+      const stale = stamp.length !== legacyAdoptedAt.length
+        || stamp.some((one, index) => {
+          const prev = legacyAdoptedAt[index]
+          if (!prev) return true
+          return one.mtimeMs !== prev.mtimeMs || one.size !== prev.size
+        })
+      if (!stale) return 0
+    }
+    try {
+      const outcome = hub.adoptLegacyParkedReports()
+      // Only a finished pass may stamp: a pass that placed every line it could
+      // still has work it could not place, and its carriers keep that work.
+      // A busy lease is not a pass at all, so it stamps nothing either.
+      if (!outcome?.busy && !outcome?.incomplete) legacyAdoptedAt = stamp
+      return outcome?.adopted ?? 0
+    } catch (error) {
+      hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
+      return 0
+    }
+  }
+  // When a copy was first seen without a ledger record. It has to outlive one
+  // tick, or the grace period below could never elapse.
+  const missingSince = new Map()
+  // How long a copy may sit without a ledger record before it leaves the loop;
+  // its bytes are archived, so this only decides when retrying stops.
+  const MISSING_RECORD_GRACE_MS = 60 * 60 * 1000
+  function parkUnplaceable(report) {
+    if (parkNoted.has(report.assignmentId)) return
+    parkNoted.add(report.assignmentId)
+    // Naming the report is a courtesy, not the delivery: a store that cannot
+    // take the event must not abort the pass for every other report.
+    try {
+      hub.logEvent('report/unplaceable', {
+        assignmentId: report.assignmentId,
+        parentSessionId: report.parentSessionId,
+        reason: 'the hub knows no workspace for the parent session',
+      })
+    } catch (error) {
+      hub.logEvent('report/unplaceable-log-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'plugin')
+    }
+  }
+
   // Not every host emits `subagent/progress`, so a running worker can look
   // dead while it is simply thinking. One slow ticker proves liveness: it
   // renews the company heartbeat (which keeps the slot from being reconciled
@@ -1034,18 +1129,170 @@ export function apply(ctx, config = {}) {
         // An assignment whose child stopped answering is reported, not left
         // silent. The host is asked first: only it can say a child is gone.
         for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
-        // A parked report is retried here and consumed on success: the parked
-        // copy is the record, so a delivery removes it instead of leaving a
-        // second one behind.
-        // The parked copy is taken before the attempt and put back only when
-        // the attempt failed: a retry that keeps the file would re-report on
-        // every tick.
-        for (const report of scoped.parkedReports()) {
-          scoped.dropParkedReport(report.assignmentId)
-          const outcome = deliverAssignment(report)
-          if (!outcome?.ok) hub.parkReport(report)
+      })
+    }
+
+    // A session resolves to one workspace for the whole tick: many reports can
+    // share a parent, and findBySession scans every workspace.
+    const placements = new Map()
+    const placementOf = sessionId => {
+      if (!placements.has(sessionId)) placements.set(sessionId, hub.findBySession(sessionId))
+      return placements.get(sessionId)
+    }
+
+    // Parked reports are global, but delivery must run in the parent's
+    // workspace scope because the company facade is scope-dependent. The hub
+    // mutation that removes a delivered copy happens after that scope closes:
+    // the parked store belongs to the hub, not to a company.
+    // A line the store refused is appended to the legacy file by
+    // `parkUndelivered`, so the file is read before every pass — between
+    // passes nothing is being handed over, which is when the rewrite is safe.
+    adoptLegacyReports()
+    const seen = new Set()
+    const parked = hub.parkedReports().filter(report => {
+      if (seen.has(report.assignmentId)) return false
+      seen.add(report.assignmentId)
+      return true
+    })
+    // `parkNoted` remembers what this process has already named, so it is pruned
+    // against the copies still on disk: a copy delivered (or cleaned up) by any
+    // other path can speak again if it comes back.
+    const parkedIds = new Set(parked.map(report => report.assignmentId))
+    for (const assignmentId of parkNoted) if (!parkedIds.has(assignmentId)) parkNoted.delete(assignmentId)
+    // Pruned by the prefix before the reason: an assignment id may itself carry a
+    // colon, so cutting at the last one would read the reason as part of the id.
+    for (const key of missingSince.keys()) if (!parkedIds.has(key.replace(/:(no-workspace|no-record)$/, ''))) missingSince.delete(key)
+    for (const report of parked) {
+      const placement = placementOf(report.parentSessionId)
+      const scoped = placement ? hub.get(placement) : null
+      if (!scoped) {
+        // A parent this hub cannot place will not appear later by itself, and a
+        // silent `continue` would hide it forever. Name it once and keep the
+        // durable copy so an operator can still act on it — but not forever:
+        // after the same grace an unplaceable report is archived beside the
+        // ones whose ledger record never arrived.
+        parkUnplaceable(report)
+        const waitKey = `${report.assignmentId}:no-workspace`
+        const firstSeen = missingSince.get(waitKey) ?? Date.now()
+        missingSince.set(waitKey, firstSeen)
+        if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
+        // Every reason this assignment was waiting under, so a report that moved
+        // from one branch to the other does not keep a stale first-seen time.
+        for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
+        hub.archiveParkedReport(report.assignmentId, 'no-workspace')
+        parkNoted.delete(report.assignmentId)
+        hub.logEvent('report/orphaned', {
+          assignmentId: report.assignmentId,
+          reason: 'the parent session never resolved to a workspace',
+        }, 'controller')
+        continue
+      }
+      // The parked copy carries the assignment id, not the ledger record. Two
+      // things come from the ledger: whether this assignment is already
+      // delivered (a second report is a duplicate) and whether the workspace
+      // that parked the copy is the one this parent resolves to. The outcome
+      // itself stays the parked payload — it was written when the child ended,
+      // and the ledger record may since have been trimmed.
+      const record = scoped.assignmentById(report.assignmentId)
+      if (record?.deliveredAt && record.live === true) {
+        hub.dropParkedReport(report.assignmentId)
+        parkNoted.delete(report.assignmentId)
+        for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
+        scoped.logEvent('report/duplicate', {
+          assignmentId: report.assignmentId,
+          deliveredAt: record.deliveredAt,
+        }, 'controller')
+        continue
+      }
+      if (!record) {
+        // Absence is not proof of delivery: the parent may not have written the
+        // record yet, and a ledger is trimmed. The copy waits out a grace period
+        // first; only then does it leave the loop, and even then its bytes are
+        // kept for an operator instead of being dropped.
+        const waitKey = `${report.assignmentId}:no-record`
+        const firstSeen = missingSince.get(waitKey) ?? Date.now()
+        missingSince.set(waitKey, firstSeen)
+        if (!parkNoted.has(report.assignmentId)) {
+          parkNoted.add(report.assignmentId)
+          scoped.logEvent('report/no-record', { assignmentId: report.assignmentId, reason: 'the ledger holds no assignment for this report yet' }, 'controller')
+        }
+        if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
+        missingSince.delete(waitKey)
+        // Absence was never proof of delivery, so the copy is only archived when
+        // the ledger still has nothing to say about it at the end of the grace.
+        const late = scoped.assignmentById(report.assignmentId)
+        // A record that appeared without a delivery is handled by the normal
+        // path below. A ledger that still has nothing to say has had its hour:
+        // the copy is archived with its reason and named, so the loop ends with
+        // an operator able to act instead of a report retried forever.
+        // A record in history is not a delivery waiting to happen: delivering it
+        // again would hand the parent an outcome it already received.
+        if (late && late.live === true && !late.deliveredAt) {
+          // The record arrived inside the hour: the copy is retried now rather
+          // than waiting out a second grace.
+          const { live: _lateLive, ...lateFields } = late
+          const outcome = { ...lateFields, ...report, assignmentId: late.assignmentId ?? report.assignmentId }
+          const delivered = storage.run(scopeOfCompany(scoped), () => {
+            try {
+              return deliverAssignment(outcome)
+            } catch (error) {
+              try {
+                scoped.logEvent('report/retry-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'controller')
+              } catch { /* the durable copy is the record */ }
+              return null
+            }
+          })
+          // A delivery that re-parked itself wrote a fresh copy: dropping it here
+          // would delete the only copy of an outcome nobody has received.
+          if (delivered?.ok && !delivered?.parked) hub.dropParkedReport(report.assignmentId)
+          continue
+        }
+        hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
+        scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
+        continue
+      }
+      for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
+      // Identity and delivery come from the record; every outcome field stays
+      // the child's own words. The record may have been trimmed or moved on,
+      // so it is the weaker source for anything the report already says.
+      const { live: _live, ...recordFields } = record
+      const outcome = {
+        ...recordFields,
+        ...report,
+        assignmentId: record.assignmentId ?? report.assignmentId,
+        parentSessionId: record.parentSessionId ?? report.parentSessionId,
+        workspaceId: record.workspaceId ?? report.workspaceId,
+      }
+      // A report that was never delivered must not look delivered.
+      if (record.deliveredAt) outcome.deliveredAt = record.deliveredAt
+      const delivered = storage.run(scopeOfCompany(scoped), () => {
+        // The parked copy is the record: drop it only once the parent has
+        // actually received the report, so a failed attempt stays retryable.
+        // `deliverAssignment` reaches `hub.deliverReport()`, which parks the
+        // report again by itself when the parent cannot be placed or the
+        // workspace disagrees; any other refusal leaves the copy where it is.
+        try {
+          return deliverAssignment(outcome)
+        } catch (error) {
+          // Logging must not abort the tick: a throw here would skip every
+          // remaining parked report.
+          try {
+            scoped.logEvent('report/retry-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'controller')
+          } catch { /* the durable copy is the record */ }
+          return null
         }
       })
+      if (delivered?.ok && !delivered?.parked) {
+        hub.dropParkedReport(report.assignmentId)
+        parkNoted.delete(report.assignmentId)
+      } else {
+        // The copy stays and the next tick tries again. A failure that keeps
+        // failing is named once, so it is visible without flooding the log.
+        if (!parkNoted.has(report.assignmentId)) {
+          parkNoted.add(report.assignmentId)
+          scoped.logEvent('report/retry-pending', { assignmentId: report.assignmentId, reason: delivered?.reason ?? 'the parent did not accept the report' }, 'controller')
+        }
+      }
     }
   }, 60 * 1000)
   /**

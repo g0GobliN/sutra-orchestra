@@ -1046,42 +1046,25 @@ export function apply(ctx, config = {}) {
   // with each other on every path; one token cannot disagree with itself.
   let running = null
   /** How long one tick may hold the guard before the next one takes it back. */
-  const STUCK_TICK_MS = 2 * 60 * 1000
-  /**
-   * A monotonic clock: the wall clock can jump backwards (NTP, a laptop waking)
-   * and would then keep a stuck tick stuck for as long as the jump lasted.
-   */
-  const uptimeMs = () => Math.round(performance.now())
-  let startedAt = 0
   // The body below is synchronous: nothing it calls waits, so a callback always
   // finishes before the timer can fire again and `running` is only ever held by
-  // a re-entrant call, which cannot happen. The guard and the stuck release are
-  // therefore insurance for a tick that someday awaits.
+  // a re-entrant call, which cannot happen. The guard logs one interval that
+  // overlaps rather than letting a second body run against the same stores, and
+  // it never releases another run's ownership: only the run holding `running`
+  // clears it, so a body that somehow resumes cannot free a newer one.
   const livenessTick = setInterval(() => {
     if (running) {
-      // A tick that never returns would skip for the life of the process, and
-      // every workspace would stop being renewed. After two intervals the guard
-      // is written off so the next interval can start a run; this callback only
-      // releases it and never starts a body of its own.
-      const waited = uptimeMs() - startedAt
-      if (waited < STUCK_TICK_MS) {
-        recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running', waitedMs: waited })
-        return
-      }
-      recordTickProblem(null, 'tick/stuck', { reason: 'a tick outlived two intervals and was released', waitedMs: waited })
-      running = null
+      recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running' })
       return
     }
     const mine = {}
     running = mine
-    startedAt = uptimeMs()
     try {
       runLivenessTick()
     } catch (error) {
       // Last resort: an error this far up would otherwise kill the process.
       recordTickProblem(null, 'tick/failed', { error: describeError(error) })
     } finally {
-      // Only the run that still owns the guard may release it.
       if (running === mine) running = null
     }
   }, 60 * 1000)
@@ -1193,14 +1176,11 @@ export function apply(ctx, config = {}) {
     // tick, and forget the id once the file carries the mark or is gone.
     for (const assignmentId of deliveredParked) {
       try {
-        // A missing file needs no mark and no unlink: the copy is gone, which is
-        // the same state a successful mark reaches, so the id is finished with.
-        // The reconcile above usually forgets such an id first, so this branch is
-        // a guard against a file vanishing between those two steps.
-        if (!hub.markParkedReportDelivered(assignmentId)) {
-          deliveredParked.delete(assignmentId)
-          continue
-        }
+        // The marker is retried first, so a copy that can be marked keeps the
+        // record a restart needs. It is removed either way: an unparseable file
+        // cannot take a mark, and removing it reaches the same end state — the
+        // parent has the report and no copy of it remains.
+        hub.markParkedReportDelivered(assignmentId)
         hub.dropParkedReport(assignmentId)
         deliveredParked.delete(assignmentId)
       } catch {
@@ -1222,7 +1202,12 @@ export function apply(ctx, config = {}) {
           ...hub.deliveredParkedReports().map(report => report.assignmentId),
         ])
         for (const assignmentId of deliveredParked) {
-          if (!onDisk.has(assignmentId)) deliveredParked.delete(assignmentId)
+          // Only a file that is really gone may be forgotten: the list readers
+          // skip a copy they cannot parse, and forgetting that one would hand it
+          // over again as soon as it became readable.
+          if (onDisk.has(assignmentId)) continue
+          if (hub.hasParkedReport(assignmentId)) continue
+          deliveredParked.delete(assignmentId)
         }
       }
       // The reconcile above runs first so a copy another host marked mid-tick is

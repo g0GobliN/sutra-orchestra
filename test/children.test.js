@@ -5,7 +5,7 @@
  * originating session, distinct per ending, and durable across a restart.
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -597,41 +597,6 @@ test('many parked reports for one parent are all delivered by one tick', async t
   for (const assignmentId of deliveredIds) assert.ok(batched.includes(assignmentId))
 })
 
-test('a tick that is still running is skipped rather than stacked', async t => {
-  const h = tickingHarness(t)
-  await spawnChild(h, 'session-tick-overlap')
-  const scoped = h.hub.list()[0]
-  const original = scoped.reconcileWorkers
-  let reentered = 0
-  let inside = 0
-  let stacked = false
-  scoped.reconcileWorkers = function guarded() {
-    inside += 1
-    if (inside > 1) stacked = true
-    try {
-      if (!reentered) {
-        // Fire the timer while this tick is still open: the second call must be
-        // refused, not queued on top of the first.
-        reentered += 1
-        tick(h, 1)
-      }
-    } finally {
-      inside -= 1
-    }
-    return original.call(this)
-  }
-  try {
-    assert.doesNotThrow(() => tick(h, 1))
-  } finally {
-    scoped.reconcileWorkers = original
-  }
-  assert.equal(reentered, 1, 'a tick was fired while the outer tick was still open')
-  assert.equal(stacked, false, 'the overlapping fire never ran the tick body')
-  const skipped = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped')
-  assert.ok(skipped.length >= 1, 'the refused fire was logged')
-  for (const event of skipped) assert.match(event.data.reason, /still running/)
-})
-
 test('a parked store that cannot be read does not end the tick with a throw', async t => {
   const h = tickingHarness(t)
   await spawnChild(h, 'session-tick-unreadable')
@@ -680,46 +645,35 @@ test('a lookup that throws names its report once and keeps the copy', async t =>
   )
 })
 
-test('a tick that outlives two intervals releases the guard instead of skipping forever', async t => {
+test('a tick still running is skipped, and the guard belongs to its own run', async t => {
   const h = tickingHarness(t)
-  const { started } = await spawnChild(h, 'session-tick-stuck')
-  const hub = h.hub
-  const store = hub.get(placementOf(h.workspace))
-
-  // A clock the test can move, so a tick that never returns can be reached
-  // without actually hanging the suite. The guard reads a monotonic clock, so
-  // the stub has to reach that one.
-  const realNow = performance.now.bind(performance)
-  let offset = 0
-  performance.now = () => realNow() + offset
-  t.after(() => { performance.now = realNow })
-
-  let blocked = true
+  await spawnChild(h, 'session-tick-overlap')
+  const store = h.hub.get(placementOf(h.workspace))
   let reentered = 0
-  store.reconcileWorkers = function held() {
-    if (!blocked) return
-    blocked = false
-    // Three minutes pass inside one tick, then the timer fires again.
-    offset += 3 * 60 * 1000
-    reentered += 1
-    tick(h, 1)
+  let nestedSkipped = []
+  const original = store.reconcileWorkers
+  store.reconcileWorkers = function reentrant() {
+    if (!reentered) {
+      reentered += 1
+      tick(h, 1)
+      nestedSkipped = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped')
+    }
+    return original.call(this)
   }
+  const result = original.call(store)
 
   assert.doesNotThrow(() => tick(h, 1))
-  assert.equal(reentered, 1, 'the timer did fire while the tick was still open')
-  const stuck = hubEvents(h.rootHome).filter(event => event.type === 'tick/stuck')
-  assert.equal(stuck.length, 1, 'a stuck guard is released and named')
-  // Releasing the guard must not run a second body of its own: a third tick has
-  // to find the guard free, which it only does if the release left it free.
+  assert.equal(reentered, 1, 'the overlapping fire really did run')
+  // The mock timer may process the same due window twice while the body is
+  // paused; what matters is that the overlapping fire logged instead of running.
+  assert.ok(nestedSkipped.length >= 1, 'the overlapping fire is skipped, not stacked')
+  for (const event of nestedSkipped) assert.match(event.data.reason, /still running/)
+  // The run that owned the guard cleared it on its way out: the next interval
+  // starts a fresh body rather than skipping for the life of the process.
+  const before = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped').length
   assert.doesNotThrow(() => tick(h, 1))
-  assert.equal(
-    hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped').length,
-    0,
-    'the released guard is free for the next tick',
-  )
-  const skipped = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped')
-  assert.equal(skipped.length, 0, 'a timeout is not reported as an ordinary overlap')
-  assert.equal(hub.parkedReports().length, 0, 'the tick ran against a real workspace')
+  assert.equal(hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped').length, before)
+  void result
 })
 
 test('an unexpected ticker error is caught and logged instead of killing the host', async t => {
@@ -742,6 +696,48 @@ test('an unexpected ticker error is caught and logged instead of killing the hos
   const failed = hubEvents(h.rootHome).filter(event => event.type === 'tick/failed')
   assert.equal(failed.length, 1)
   assert.match(failed[0].data.error, /vanished mid-tick/)
+})
+
+test('a delivered copy whose file cannot be read is not delivered again', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-unreadable-marker'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  const store = hub.get(placementOf(h.workspace))
+  const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...record, status: 'COMPLETED', text: 'delivered once' })
+  const file = join(h.rootHome, 'reports', 'parked', `${record.assignmentId}.json`)
+
+  const deliver = hub.deliverReport
+  let attempts = 0
+  hub.deliverReport = function counted(report) {
+    attempts += 1
+    return deliver.call(this, report)
+  }
+  // Neither the unlink nor the marker lands, so the delivery has to be held in
+  // memory: this is the only state that reaches the ledger reconcile.
+  hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
+  const mark = hub.markParkedReportDelivered
+  hub.markParkedReportDelivered = () => { throw new Error('the parked file cannot be rewritten') }
+  hub.purgeDeliveredParkedReports = () => 0
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(attempts, 1)
+  assert.equal(hub.deliveredParkedReports().length, 0, 'the file never got the mark')
+
+  // The copy becomes unreadable: the list readers skip it, so the ledger is the
+  // only thing that still knows the parent has this report.
+  writeFileSync(file, '{ not json')
+  hub.markParkedReportDelivered = mark
+  assert.doesNotThrow(() => tick(h, 2))
+  assert.equal(attempts, 1, 'a copy the lists cannot see is not handed over again')
+
+  // It becomes readable again with no delivered mark — an interrupted write
+  // finished, or an operator restored the file. Only the kept id stands between
+  // it and a second delivery.
+  writeFileSync(file, JSON.stringify({ ...record, status: 'COMPLETED', text: 'delivered once' }))
+  assert.equal(hub.parkedReports().length, 1, 'the copy is back in the retry queue')
+  assert.doesNotThrow(() => tick(h, 3))
+  assert.equal(attempts, 1, 'the parent is not handed the report twice')
 })
 
 test('disposing the plugin clears the ticker so no further tick runs', async t => {

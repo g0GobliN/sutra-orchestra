@@ -1025,31 +1025,69 @@ export function apply(ctx, config = {}) {
   // away) and moves the card's clock, so the board shows an agent at work
   // instead of a card that went quiet. Sixty seconds is slow enough to cost
   // nothing and fast enough that a card never reads as stale.
+  //
+  // The tick is the one place where a single bad record could take the whole
+  // host down: it runs on a timer, outside any request, so an escaping throw
+  // becomes an uncaughtException. Every unit of work below is therefore
+  // isolated on its own, and a failure is logged rather than propagated. A
+  // tick that is still running when the next one fires is skipped, so a slow
+  // workspace cannot stack ticks on top of each other.
+  let ticking = false
   const livenessTick = setInterval(() => {
+    if (ticking) {
+      recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running' })
+      return
+    }
+    ticking = true
+    try {
+      runLivenessTick()
+    } catch (error) {
+      // Last resort: an error this far up would otherwise kill the process.
+      recordTickProblem(null, 'tick/failed', { error: describeError(error) })
+    } finally {
+      ticking = false
+    }
+  }, 60 * 1000)
+
+  /** A message safe to log: an error's text, never the error object itself. */
+  function describeError(error) {
+    return String(error?.message ?? error)
+  }
+
+  /**
+   * Log a problem without letting the log itself become one more failure.
+   * `scoped` is the workspace whose company store should carry the line; when
+   * the failure happened before a workspace was known, the hub records it.
+   */
+  function recordTickProblem(scoped, type, data) {
+    try {
+      if (scoped) scoped.logEvent(type, data, 'controller')
+      else hub.logEvent(type, data, 'controller')
+    } catch {
+      // The tick's job is to keep running; a lost log line is the lesser harm.
+    }
+  }
+
+  /**
+   * Renew every workspace's clock and retry the reports parked for delivery.
+   * Each workspace and each parked report is handled in isolation, so one
+   * broken store or one undeliverable report leaves the rest of the tick
+   * working. Nothing here throws.
+   */
+  function runLivenessTick() {
     // No request context exists on a ticker, so the loop asks the hub for every
     // workspace and enters each one explicitly. A folder's slots are renewed by
     // its own store only.
     for (const scoped of hub.list()) {
-      storage.run(scopeOfCompany(scoped), () => {
-        // A card that is no longer running must not keep a slot, whatever the
-        // worker registry says: finish, cancel and requeue all release here.
-        scoped.releaseClosedWorkers()
-        for (const worker of scoped.workers.active) {
-          if (!worker?.taskId) continue
-          // A registry restored from disk describes children of an earlier host
-          // process; only a real progress event may revive one (see Company.init).
-          if (worker.adopted) continue
-          scoped.heartbeat(worker.id)
-          scoped.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
-          const task = scoped.getTask(worker.taskId)
-          if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
-        }
-        // Children that died without an end event are reclaimed by their heartbeat.
-        scoped.reconcileWorkers()
-        // An assignment whose child stopped answering is reported, not left
-        // silent. The host is asked first: only it can say a child is gone.
-        for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
-      })
+      try {
+        storage.run(scopeOfCompany(scoped), () => renewWorkspace(scoped))
+      } catch (error) {
+        // A workspace whose store is unreadable must not stop the others.
+        recordTickProblem(scoped, 'tick/workspace-failed', {
+          workspaceId: scoped?.workspace?.id ?? null,
+          error: describeError(error),
+        })
+      }
     }
 
     // A session resolves to one workspace for the whole tick: many reports can
@@ -1064,42 +1102,96 @@ export function apply(ctx, config = {}) {
     // workspace scope because the company facade is scope-dependent. The hub
     // mutation that removes a delivered copy happens after that scope closes:
     // the parked store belongs to the hub, not to a company.
-    const parked = hub.parkedReports()
+    let parked
+    try {
+      parked = hub.parkedReports()
+    } catch (error) {
+      // Without the list there is nothing to retry, but the tick still ends
+      // cleanly and the durable copies stay where they are.
+      recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
+      return
+    }
     const stillParked = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
     for (const report of parked) {
-      const placement = placementOf(report.parentSessionId)
-      const scoped = placement ? hub.get(placement) : null
-      if (!scoped) {
-        // A parent this hub cannot place will not appear later by itself, and a
-        // silent `continue` would hide it forever. Name it once and keep the
-        // durable copy so an operator can still act on it.
-        parkUnplaceable(report)
-        continue
-      }
-      const delivered = storage.run(scopeOfCompany(scoped), () => {
-        // The parked copy is the record: drop it only once the parent has
-        // actually received the report, so a failed attempt stays retryable.
-        // `deliverAssignment` reaches `hub.deliverReport()`, which parks the
-        // report again by itself when the parent cannot be placed or the
-        // workspace disagrees; any other refusal leaves the copy where it is.
-        try {
-          return deliverAssignment(report)
-        } catch (error) {
-          // Logging must not abort the tick: a throw here would skip every
-          // remaining parked report.
-          try {
-            scoped.logEvent('report/retry-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'controller')
-          } catch { /* the durable copy is the record */ }
-          return null
-        }
-      })
-      if (delivered?.ok) {
-        hub.dropParkedReport(report.assignmentId)
-        parkNoted.delete(report.assignmentId)
+      try {
+        retryParkedReport(report, placementOf)
+      } catch (error) {
+        // One report's failure must not stop the reports queued behind it.
+        recordTickProblem(null, 'tick/report-failed', {
+          assignmentId: report?.assignmentId ?? null,
+          error: describeError(error),
+        })
       }
     }
-  }, 60 * 1000)
+  }
+
+  /** One workspace's renewal pass. Throws to the caller, which logs it. */
+  function renewWorkspace(scoped) {
+    // A card that is no longer running must not keep a slot, whatever the
+    // worker registry says: finish, cancel and requeue all release here.
+    scoped.releaseClosedWorkers()
+    for (const worker of scoped.workers.active) {
+      if (!worker?.taskId) continue
+      // A registry restored from disk describes children of an earlier host
+      // process; only a real progress event may revive one (see Company.init).
+      if (worker.adopted) continue
+      scoped.heartbeat(worker.id)
+      scoped.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+      const task = scoped.getTask(worker.taskId)
+      if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
+    }
+    // Children that died without an end event are reclaimed by their heartbeat.
+    scoped.reconcileWorkers()
+    // An assignment whose child stopped answering is reported, not left
+    // silent. The host is asked first: only it can say a child is gone.
+    for (const record of scoped.sweepAssignments(hostChildIsLive)) {
+      try {
+        deliverAssignment(record)
+      } catch (error) {
+        // The record stays undelivered, so the next tick retries it.
+        recordTickProblem(scoped, 'assignment/delivery-failed', {
+          assignmentId: record?.assignmentId ?? null,
+          error: describeError(error),
+        })
+      }
+    }
+  }
+
+  /** One parked report's delivery attempt. Never throws to the caller. */
+  function retryParkedReport(report, placementOf) {
+    const placement = placementOf(report.parentSessionId)
+    const scoped = placement ? hub.get(placement) : null
+    if (!scoped) {
+      // A parent this hub cannot place will not appear later by itself, and a
+      // silent `continue` would hide it forever. Name it once and keep the
+      // durable copy so an operator can still act on it.
+      parkUnplaceable(report)
+      return
+    }
+    const delivered = storage.run(scopeOfCompany(scoped), () => {
+      // The parked copy is the record: drop it only once the parent has
+      // actually received the report, so a failed attempt stays retryable.
+      // `deliverAssignment` reaches `hub.deliverReport()`, which parks the
+      // report again by itself when the parent cannot be placed or the
+      // workspace disagrees; any other refusal leaves the copy where it is.
+      try {
+        return deliverAssignment(report)
+      } catch (error) {
+        // Logging must not abort the tick: a throw here would skip every
+        // remaining parked report.
+        recordTickProblem(scoped, 'report/retry-failed', {
+          assignmentId: report.assignmentId,
+          error: describeError(error),
+        })
+        return null
+      }
+    })
+    if (delivered?.ok) {
+      hub.dropParkedReport(report.assignmentId)
+      parkNoted.delete(report.assignmentId)
+    }
+  }
   /**
    * What the host knows about one child. `true` alive, `false` gone, null when
    * this host exposes no such answer — the sweep treats null as unresponsive

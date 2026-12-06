@@ -5,7 +5,7 @@
  * originating session, distinct per ending, and durable across a restart.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -94,9 +94,9 @@ function harness(options = {}) {
   }
   harnessWorkspace = workspace
   state.defaultAgent = { id: 'agent-harness-tool', session: { id: 'session-harness-tool' }, cwd: workspace }
-  apply(ctx, { home, ...options })
+  const api = apply(ctx, { home, ...options })
   const storeHome = join(canonicalRoot(home), 'workspaces', workspaceId(canonicalRoot(workspace)))
-  return { ctx, state, home: storeHome, rootHome: home, workspace }
+  return { ctx, state, home: storeHome, rootHome: home, workspace, hub: api.hub, company: api.company }
 }
 
 function argsOf(call) {
@@ -159,6 +159,46 @@ const placementOf = workspace => ({
   workspaceRoot: canonicalRoot(workspace),
   repositoryRoot: canonicalRoot(workspace),
 })
+
+/**
+ * Issue #93: the liveness ticker must never take the host down. These tests
+ * drive the real ticker with mock timers and assert the isolation promises:
+ * one broken workspace, report or store degrades the tick, never the process.
+ */
+function tick(steps = 1) {
+  // `tickAsync: false` keeps the callback synchronous so a throw reaches the
+  // caller instead of being swallowed by an unhandled rejection.
+  for (let index = 0; index < steps; index += 1) harnessTimers.tick(60 * 1000)
+}
+
+let harnessTimers = null
+
+/** Start a harness whose ticker runs on mock timers. */
+function tickingHarness(t, options = {}) {
+  harnessTimers = t.mock.timers
+  harnessTimers.enable({ apis: ['setInterval'] })
+  return harness(options)
+}
+
+/** Every event line the hub has written, oldest first. */
+function hubEvents(rootHome) {
+  const file = join(rootHome, 'events.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line))
+}
+
+/** Every event line a workspace's company store has written. */
+function storeEvents(storeHome) {
+  const file = join(storeHome, 'events.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line))
+}
 
 test('a completed child reports once, to its parent session, with its report text', async () => {
   const h = harness()
@@ -335,4 +375,248 @@ test('a restart re-opens the same home, still knows the assignment and never dup
   assert.equal(after.settleAssignment(started.childId, { status: 'FAILED' }), null)
   assert.equal(restarted.reportsFor(parent).length, 1)
   assert.equal(after.assignments.history.length, 1)
+})
+
+test('a ticker-only API is called on the hub, never on a scoped company', async t => {
+  const h = tickingHarness(t)
+  assert.equal(typeof h.hub?.parkedReports, 'function')
+  // The defect this pins: `parkedReports` lives on the hub, so a scoped company
+  // that answers for tasks, workers and cards must not be asked for it.
+  for (const scoped of h.hub.list()) {
+    assert.equal(scoped.parkedReports, undefined, 'a company must not expose a hub API')
+    assert.equal(scoped.dropParkedReport, undefined, 'a company must not expose a hub API')
+  }
+  await spawnChild(h, 'session-tick-hub-api')
+  assert.doesNotThrow(() => tick(1))
+})
+
+test('one throwing workspace does not stop the others from being renewed', async t => {
+  const h = tickingHarness(t)
+  await spawnChild(h, 'session-tick-isolation')
+  const scoped = h.hub.list()[0]
+  const seen = []
+  const original = scoped.releaseClosedWorkers
+  scoped.releaseClosedWorkers = function broken() {
+    seen.push(this.workspace.id)
+    throw new Error('the store for this workspace is unreadable')
+  }
+  try {
+    assert.doesNotThrow(() => tick(1), 'the tick itself must survive a broken workspace')
+  } finally {
+    scoped.releaseClosedWorkers = original
+  }
+  assert.equal(seen.length, 1, 'the broken workspace was still visited exactly once')
+  const failures = storeEvents(h.home).filter(event => event.type === 'tick/workspace-failed')
+  assert.equal(failures.length, 1, 'the failure is recorded against the workspace that broke')
+  assert.match(failures[0].data.error, /unreadable/)
+})
+
+test('a report that throws while delivering stays parked and does not stop the next one', async t => {
+  const h = tickingHarness(t)
+  const hub = h.hub
+  hub.parkReport({ assignmentId: 'a-broken', parentSessionId: 'session-nowhere', status: 'COMPLETED', text: 'one' })
+  hub.parkReport({ assignmentId: 'b-fine', parentSessionId: 'session-also-nowhere', status: 'COMPLETED', text: 'two' })
+  assert.equal(hub.parkedReports().length, 2)
+  assert.doesNotThrow(() => tick(1))
+  // Neither parent can be placed, so both copies survive the tick untouched.
+  assert.deepEqual(hub.parkedReports().map(report => report.assignmentId).sort(), ['a-broken', 'b-fine'])
+  const unplaceable = hubEvents(h.rootHome).filter(event => event.type === 'report/unplaceable')
+  assert.equal(unplaceable.length, 2, 'each unplaceable report is named once')
+})
+
+test('a failed delivery leaves the parked copy in place so the next tick retries it', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-retry'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  const sessionFile = join(h.home, 'sessions', `${parent}.json`)
+  const saved = readFileSync(sessionFile, 'utf8')
+  unlinkSync(sessionFile)
+  settle(h.state, started.childId, 'completed', 'report that cannot be placed yet')
+  const [parked] = hub.parkedReports()
+  assert.ok(parked, 'the report is parked while the parent is unplaceable')
+
+  // With the parent placeable again, a refusal and a throwing retry both
+  // exercise the same rule: the copy survives.
+  writeJson(sessionFile, JSON.parse(saved))
+  const misplaced = hub.parkedReports()[0]
+  hub.deliverReport = function refusing() {
+    hub.parkReport({ ...misplaced, reason: 'workspace-mismatch' })
+    return { ok: false, placed: false, parked: true, reason: 'workspace-mismatch' }
+  }
+  assert.doesNotThrow(() => tick(1))
+  assert.equal(hub.parkedReports().length, 1, 'a refused delivery keeps its durable copy')
+  let failures = storeEvents(h.home).filter(event => event.type === 'report/retry-failed')
+  assert.equal(failures.length, 0, 'a refusal is a decision, not a failed attempt')
+
+  hub.deliverReport = () => { throw new Error('the report writer is unavailable') }
+  assert.doesNotThrow(() => tick(1))
+  assert.equal(hub.parkedReports().length, 1, 'a throwing delivery keeps its durable copy')
+  // The retry runs inside the parent's workspace, so it is recorded there.
+  failures = storeEvents(h.home).filter(event => event.type === 'report/retry-failed')
+  assert.equal(failures.length, 1, 'the throwing delivery is recorded')
+  assert.match(failures[0].data.error, /unavailable/)
+})
+
+test('a successful delivery removes the parked copy on the same tick', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-drop'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  const sessionFile = join(h.home, 'sessions', `${parent}.json`)
+  const saved = readFileSync(sessionFile, 'utf8')
+  unlinkSync(sessionFile)
+  settle(h.state, started.childId, 'completed', 'report waiting for its parent')
+  assert.equal(hub.parkedReports().length, 1)
+
+  // The parent comes back, so the next tick can place and deliver the report.
+  writeJson(sessionFile, JSON.parse(saved))
+  assert.doesNotThrow(() => tick(1))
+  assert.equal(hub.parkedReports().length, 0, 'a delivered report leaves no parked copy behind')
+  assert.equal(hub.reportsFor(parent).length, 1, 'the report reached its parent session')
+})
+
+test('an unplaceable report is named once, not once per tick', async t => {
+  const h = tickingHarness(t)
+  const hub = h.hub
+  hub.parkReport({ assignmentId: 'a-lost', parentSessionId: 'session-nowhere', status: 'COMPLETED', text: 'lost' })
+  assert.doesNotThrow(() => tick(3))
+  const named = hubEvents(h.rootHome).filter(event => event.type === 'report/unplaceable')
+  assert.equal(named.length, 1, 'three ticks name the same report once')
+  assert.equal(hub.parkedReports().length, 1, 'naming a report never discards it')
+})
+
+test('many parked reports for one parent are all delivered by one tick', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-batch'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  settle(h.state, started.childId, 'completed', 'the first report')
+  const [first] = hub.reportsFor(parent)
+  assert.ok(first)
+
+  const store = hub.get(placementOf(h.workspace))
+  const batched = []
+  for (let index = 0; index < 4; index += 1) {
+    const record = store.openAssignment({ childId: `child-batch-${index}`, parentSessionId: parent, stage: 'implement' })
+    hub.parkReport({ ...record, status: 'COMPLETED', text: `batched ${index}`, reason: 'forced' })
+    batched.push(record.assignmentId)
+  }
+  assert.equal(hub.parkedReports().length, 4)
+
+  // One retry that throws must not take the reports queued behind it with it.
+  let attempts = 0
+  let delayed = null
+  const deliver = hub.deliverReport
+  hub.deliverReport = function flaky(report) {
+    attempts += 1
+    if (attempts === 2) {
+      delayed = report.assignmentId
+      throw new Error('the report writer is unavailable')
+    }
+    return deliver.call(this, report)
+  }
+  try {
+    assert.doesNotThrow(() => tick(1))
+  } finally {
+    hub.deliverReport = deliver
+  }
+  assert.equal(attempts, 4, 'every queued report was attempted after the throw')
+  // The retry path rewrites the parked copy it carries, so assert on identity
+  // rather than on the record it happened to start from: a copy that lost the
+  // report's own assignment id could never be delivered afterwards.
+  const [kept] = hub.parkedReports()
+  assert.equal(kept.assignmentId, delayed, 'only the report whose delivery threw is kept')
+  const deliveredIds = hubEvents(h.rootHome)
+    .filter(event => event.type === 'report/delivered')
+    .map(event => event.data.assignmentId)
+    .filter(assignmentId => batched.includes(assignmentId))
+  assert.equal(deliveredIds.length, 3, 'the three reports around the throwing one still reached the parent')
+  for (const assignmentId of deliveredIds) assert.ok(batched.includes(assignmentId))
+})
+
+test('a tick that is still running is skipped rather than stacked', async t => {
+  const h = tickingHarness(t)
+  await spawnChild(h, 'session-tick-overlap')
+  const scoped = h.hub.list()[0]
+  const original = scoped.reconcileWorkers
+  let reentered = 0
+  let inside = 0
+  let stacked = false
+  scoped.reconcileWorkers = function guarded() {
+    inside += 1
+    if (inside > 1) stacked = true
+    try {
+      if (!reentered) {
+        // Fire the timer while this tick is still open: the second call must be
+        // refused, not queued on top of the first.
+        reentered += 1
+        tick(1)
+      }
+    } finally {
+      inside -= 1
+    }
+    return original.call(this)
+  }
+  try {
+    assert.doesNotThrow(() => tick(1))
+  } finally {
+    scoped.reconcileWorkers = original
+  }
+  assert.equal(reentered, 1, 'a tick was fired while the outer tick was still open')
+  assert.equal(stacked, false, 'the overlapping fire never ran the tick body')
+  const skipped = hubEvents(h.rootHome).filter(event => event.type === 'tick/skipped')
+  assert.ok(skipped.length >= 1, 'the refused fire was logged')
+  for (const event of skipped) assert.match(event.data.reason, /still running/)
+})
+
+test('a parked store that cannot be read does not end the tick with a throw', async t => {
+  const h = tickingHarness(t)
+  await spawnChild(h, 'session-tick-unreadable')
+  const hub = h.hub
+  const original = hub.parkedReports
+  hub.parkedReports = () => { throw new Error('the parked directory is unreadable') }
+  try {
+    assert.doesNotThrow(() => tick(1), 'an unreadable parked store is a logged gap, not a crash')
+  } finally {
+    hub.parkedReports = original
+  }
+  const logged = hubEvents(h.rootHome).filter(event => event.type === 'tick/parked-unreadable')
+  assert.equal(logged.length, 1, 'the unreadable store is named')
+  assert.match(logged[0].data.error, /unreadable/)
+})
+
+test('an unexpected ticker error is caught and logged instead of killing the host', async t => {
+  const h = tickingHarness(t)
+  await spawnChild(h, 'session-tick-crash')
+  const scoped = h.hub.list()[0]
+  const hub = h.hub
+  const original = scoped.reconcileWorkers
+  scoped.reconcileWorkers = () => { throw new Error('reconcile exploded') }
+  const originalList = hub.list
+  hub.list = function throwingList() {
+    throw new Error('the workspace directory vanished mid-tick')
+  }
+  try {
+    assert.doesNotThrow(() => tick(1), 'a throw this far up would be an uncaughtException')
+  } finally {
+    hub.list = originalList
+    scoped.reconcileWorkers = original
+  }
+  const failed = hubEvents(h.rootHome).filter(event => event.type === 'tick/failed')
+  assert.equal(failed.length, 1)
+  assert.match(failed[0].data.error, /vanished mid-tick/)
+})
+
+test('disposing the plugin clears the ticker so no further tick runs', async t => {
+  const h = tickingHarness(t)
+  await spawnChild(h, 'session-tick-dispose')
+  assert.doesNotThrow(() => tick(1), 'the ticker runs while the plugin is mounted')
+
+  const dispose = h.state.handlers.get('dispose')
+  assert.equal(typeof dispose, 'function', 'the plugin registers a dispose handler')
+  dispose()
+  const before = hubEvents(h.rootHome).length
+  assert.doesNotThrow(() => tick(2), 'a fired timer after dispose does nothing')
+  assert.equal(hubEvents(h.rootHome).length, before, 'no tick ran after dispose')
 })

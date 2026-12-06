@@ -5,7 +5,7 @@
  * originating session, distinct per ending, and durable across a restart.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -366,6 +366,28 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     // store would not take it, which is the difference between kept and ignored.
     assert.match(readFileSync(join(rootHome, 'events.jsonl'), 'utf8'), /report\/adopt-refused/, 'the kept line is reported')
     assert.match(readFileSync(legacy, 'utf8'), /"status":"FAILED"/, 'the kept line survives a third adoption')
+  } finally {
+    rmSync(rootHome, { recursive: true, force: true })
+  }
+})
+
+test('a line a busy writer put beside the file is folded in, then removed', () => {
+  const rootHome = mkdtempSync(join(tmpdir(), 'director-side-'))
+  try {
+    const hub = new WorkspaceHub({ root: rootHome })
+    mkdirSync(join(rootHome, 'undelivered'), { recursive: true })
+    writeFileSync(join(rootHome, 'undelivered', 'events.jsonl'), '', 'utf8')
+    // A writer that could not take the lease writes beside the file instead of
+    // into the window a migration is about to replace.
+    const side = join(rootHome, 'undelivered', 'events.99999.jsonl')
+    writeFileSync(side, JSON.stringify({
+      event: 'child/report',
+      payload: { assignmentId: 'assign_side', parentSessionId: 'sess-side', status: 'FAILED' },
+    }) + '\n', 'utf8')
+    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the side line was adopted')
+    assert.equal(existsSync(side), false, 'the side file is gone once its line is in the store')
+    const stored = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_side.json'), 'utf8'))
+    assert.equal(stored.status, 'FAILED')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

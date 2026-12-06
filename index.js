@@ -1020,13 +1020,18 @@ export function apply(ctx, config = {}) {
     // that is busy keeps its old stamp and tries again on the next tick.
     let stamp = 0
     try {
-      stamp = statSync(join(hub.root, 'undelivered', 'events.jsonl')).mtimeMs
+      const info = statSync(join(hub.root, 'undelivered', 'events.jsonl'))
+      // Size and time together: a coarse filesystem clock can leave the time
+      // unchanged while a line was appended.
+      stamp = info.mtimeMs * 1e6 + info.size
     } catch {
       return 0
     }
     if (stamp <= legacyAdoptedAt) return 0
     try {
       const adopted = hub.adoptLegacyParkedReports()
+      // A pass that found nothing to adopt still consumed the file: its lines
+      // were read and left where they belong, so the same mtime is not read again.
       if (adopted !== null) legacyAdoptedAt = stamp
       return adopted ?? 0
     } catch (error) {
@@ -1187,8 +1192,9 @@ export function apply(ctx, config = {}) {
       // Identity and delivery come from the record; every outcome field stays
       // the child's own words. The record may have been trimmed or moved on,
       // so it is the weaker source for anything the report already says.
+      const { live: _live, ...recordFields } = record
       const outcome = {
-        ...record,
+        ...recordFields,
         ...report,
         assignmentId: record.assignmentId ?? report.assignmentId,
         parentSessionId: record.parentSessionId ?? report.parentSessionId,

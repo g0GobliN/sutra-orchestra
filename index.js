@@ -1037,20 +1037,38 @@ export function apply(ctx, config = {}) {
       })
     }
 
+    // One line per parked report whose parent cannot be placed, so an
+    // operator sees it without the tick re-logging the same report forever.
+    const parkNoted = new Set()
+    function parkUnplaceable(report) {
+      if (parkNoted.has(report.assignmentId)) return
+      parkNoted.add(report.assignmentId)
+      hub.logEvent('report/unplaceable', { assignmentId: report.assignmentId, parentSessionId: report.parentSessionId, reason: 'the hub knows no workspace for the parent session' })
+    }
+
     // Parked reports are global, but delivery must run in the parent's
     // workspace scope because the company facade is scope-dependent.
     for (const report of hub.parkedReports()) {
       const placement = hub.findBySession(report.parentSessionId)
-      // Keep the report parked until its parent can be resolved.
-      if (!placement) continue
-
-      const scoped = hub.get(placement)
-      if (!scoped) continue
+      const scoped = placement ? hub.get(placement) : null
+      if (!scoped) {
+        // A parent this hub cannot place will not appear later by itself, and a
+        // silent `continue` would hide it forever. Name it once and keep the
+        // durable copy so an operator can still act on it.
+        parkUnplaceable(report)
+        continue
+      }
 
       storage.run(scopeOfCompany(scoped), () => {
-        hub.dropParkedReport(report.assignmentId)
-        // deliverReport() re-parks the report if delivery still fails.
-        deliverAssignment(report)
+        // The parked copy is the record: drop it only once the parent has
+        // actually received the report, so a failed attempt stays retryable.
+        let outcome = null
+        try {
+          outcome = deliverAssignment(report)
+        } catch (error) {
+          scoped.logEvent('report/retry-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'controller')
+        }
+        if (outcome?.ok) hub.dropParkedReport(report.assignmentId)
       })
     }
   }, 60 * 1000)

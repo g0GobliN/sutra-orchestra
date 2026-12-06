@@ -777,9 +777,13 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
 
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(attempts, 1, 'the parent receives the report once')
-  // The failed unlink is not a line per minute: the copy took its mark and the
-  // next step clears it, so the store would only repeat itself.
-  assert.equal(storeEvents(h.home).filter(event => event.type === 'report/undroppable').length, 0)
+  // The failed unlink is named once for the delivery. The copy took its mark and
+  // the next step clears it, so the store must not say it again.
+  assert.equal(
+    storeEvents(h.home).filter(event => event.type === 'report/undroppable').length,
+    1,
+    'the failed unlink is named once for the delivery it belongs to',
+  )
 
   // The copy is still on disk but marked delivered, so it leaves the retry
   // queue — not for the next tick, and not for the one after that.

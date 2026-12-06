@@ -1160,8 +1160,12 @@ export function apply(ctx, config = {}) {
     // leaves the retry queue until its file is gone. Forgetting it while the
     // file is still there would hand the parent the same report again.
     const retryable = parked.filter(report => !deliveredParked.has(report.assignmentId))
-    const stillParked = new Set(retryable.map(report => report.assignmentId))
-    for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
+    // The naming ledger follows what the disk still lists as waiting, not the
+    // retry subset: an id held back by this process is still one the parent has
+    // to be resolved for, so pruning it here would name the same report again on
+    // the tick that finally retries it. Only ids whose copies left the disk go.
+    const onDisk = new Set(parked.map(report => report.assignmentId))
+    for (const assignmentId of parkNoted) if (!onDisk.has(assignmentId)) parkNoted.delete(assignmentId)
     // Bounded by the queue, always: an id this tick drops is forgotten here, and
     // the prune above forgets an id another path dropped.
     for (const report of retryable) {
@@ -1222,8 +1226,13 @@ export function apply(ctx, config = {}) {
         // record a restart needs. It is removed either way: a file that cannot
         // be parsed cannot take a mark, and removing it reaches the same end
         // state — the parent has the report and no copy of it remains.
+        //
+        // The id is forgotten only when the file is really gone. A drop that
+        // reports failure leaves the copy in place, and forgetting it there
+        // would let the next tick hand the report over a second time.
         hub.markParkedReportDelivered(assignmentId)
-        hub.dropParkedReport(assignmentId)
+        if (hub.dropParkedReport(assignmentId) === false) continue
+        if (hub.hasParkedReport(assignmentId)) continue
         deliveredParked.delete(assignmentId)
       } catch {
         // Still unwritable: keeping the id is what stops a second delivery.
@@ -1307,6 +1316,13 @@ export function apply(ctx, config = {}) {
       try {
         hub.dropParkedReport(report.assignmentId)
       } catch (error) {
+        // The failed unlink is a delivery trace, so it is named once here. The
+        // copy is settled by the next step, and repeating this line every minute
+        // would say nothing new.
+        recordTickProblem(scoped, 'report/undroppable', {
+          assignmentId: report.assignmentId,
+          error: describeError(error),
+        })
         // The parent has the report, so the file must never be read as still
         // waiting. The mark goes into the file because this process may not be
         // the one that retries: an in-memory list would forget on restart and
@@ -1324,9 +1340,6 @@ export function apply(ctx, config = {}) {
             markingError: describeError(markingError),
           })
         }
-        // The file is now marked, so it is out of the retry queue and the next
-        // step clears it. Naming the failed unlink here would print the same
-        // line every minute for a copy that is already in the right state.
       }
       parkNoted.delete(report.assignmentId)
     }

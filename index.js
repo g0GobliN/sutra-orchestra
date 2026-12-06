@@ -1079,11 +1079,21 @@ export function apply(ctx, config = {}) {
         parkUnplaceable(report)
         continue
       }
-      // The parked copy carries the assignment id, not the ledger record: a
-      // later tick may have settled the same assignment, and only the ledger
-      // knows whether this report still belongs to the workspace that parked
-      // it. Reading it here also proves the report is not stale.
-      const record = scoped.assignmentById(report.assignmentId) ?? report
+      // The parked copy carries the assignment id, not the ledger record: only
+      // the ledger says whether this report still belongs to a live assignment
+      // of the workspace that parked it. A copy whose assignment is gone is
+      // stale — delivering it would send an outcome twice — so it is dropped
+      // rather than delivered.
+      const record = scoped.assignmentById(report.assignmentId)
+      if (!record) {
+        hub.dropParkedReport(report.assignmentId)
+        parkNoted.delete(report.assignmentId)
+        scoped.logEvent('report/stale', {
+          assignmentId: report.assignmentId,
+          reason: 'the assignment ledger has no live record for this parked report',
+        }, 'controller')
+        continue
+      }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

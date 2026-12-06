@@ -1033,7 +1033,15 @@ export function apply(ctx, config = {}) {
       }
       const stamps = []
       for (const file of files) {
-        const info = statSync(file)
+        // One carrier another process removed between the listing and this read is
+        // not a reason to abandon the pass: it is no file at all, so it adds
+        // nothing to compare and the next listing decides again.
+        let info = null
+        try {
+          info = statSync(file)
+        } catch {
+          continue
+        }
         // Size and time together: a coarse filesystem clock can leave the time
         // unchanged while a line was appended. Both are kept as numbers: comparing
         // "999999999.5:10" with "1000000000.1:5" as text would call the later file

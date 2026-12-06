@@ -429,6 +429,31 @@ test('one throwing workspace does not stop the others from being renewed', async
   assert.match(failures[0].data.error, /unreadable/)
 })
 
+test('a workspace whose store cannot log still leaves a record on the hub', async t => {
+  const h = tickingHarness(t)
+  await spawnChild(h, 'session-tick-deaf-store')
+  const scoped = h.hub.list()[0]
+  const failWorkers = scoped.releaseClosedWorkers
+  const failLog = scoped.logEvent
+  scoped.releaseClosedWorkers = function broken() {
+    throw new Error('the store for this workspace is unreadable')
+  }
+  // The store that failed is the one expected to record the failure, so it
+  // cannot: the line has to land somewhere rather than vanish with it.
+  scoped.logEvent = function alsoBroken() {
+    throw new Error('the store for this workspace is unreadable')
+  }
+  try {
+    assert.doesNotThrow(() => tick(h, 1), 'the tick survives a workspace that cannot even log')
+  } finally {
+    scoped.releaseClosedWorkers = failWorkers
+    scoped.logEvent = failLog
+  }
+  const failures = hubEvents(h.rootHome).filter(event => event.type === 'tick/workspace-failed')
+  assert.equal(failures.length, 1, 'the hub keeps the record the broken store could not')
+  assert.match(failures[0].data.error, /unreadable/)
+})
+
 test('a report that throws while delivering stays parked and does not stop the next one', async t => {
   const h = tickingHarness(t)
   const parent = 'session-tick-throwing'
@@ -623,11 +648,12 @@ test('a parked store that cannot be read does not end the tick with a throw', as
   assert.match(logged[0].data.error, /unreadable/)
 })
 
-test('a report whose parent cannot be resolved does not stop the reports behind it', async t => {
+test('a lookup that throws names its report once and keeps the copy', async t => {
   const h = tickingHarness(t)
   const hub = h.hub
   // Resolution itself can fail — a workspace directory that cannot be read. The
-  // loop must survive that, not just a failing delivery.
+  // loop must survive that, and the report it could not place must be named
+  // exactly like a parent the hub does not know, not retried in silence.
   hub.parkReport({ assignmentId: 'a-unresolvable', parentSessionId: 'session-throws', status: 'COMPLETED', text: 'one' })
   hub.parkReport({ assignmentId: 'b-unknown', parentSessionId: 'session-unknown', status: 'COMPLETED', text: 'two' })
   const find = hub.findBySession
@@ -637,12 +663,21 @@ test('a report whose parent cannot be resolved does not stop the reports behind 
   }
 
   assert.doesNotThrow(() => tick(h, 1))
-  const failures = hubEvents(h.rootHome).filter(event => event.type === 'tick/report-failed')
-  assert.equal(failures.length, 1, 'the failure is named')
-  assert.match(failures[0].data.error, /unreadable/)
-  const unplaceable = hubEvents(h.rootHome).filter(event => event.type === 'report/unplaceable')
-  assert.equal(unplaceable.length, 1, 'the report behind it was still handled')
+  const named = hubEvents(h.rootHome).filter(event => event.type === 'report/unplaceable')
+  assert.equal(named.length, 2, 'both reports are named rather than left silent')
+  const thrown = named.find(event => event.data.assignmentId === 'a-unresolvable')
+  assert.match(thrown.data.reason, /unreadable/, 'the reason carries why the lookup failed')
+  const known = named.find(event => event.data.assignmentId === 'b-unknown')
+  assert.match(known.data.reason, /knows no workspace/, 'a plain miss keeps its own wording')
   assert.equal(hub.parkedReports().length, 2, 'both copies stay until a tick can deliver them')
+
+  // Naming is a one-time event per assignment, including for the throwing path.
+  assert.doesNotThrow(() => tick(h, 2))
+  assert.equal(
+    hubEvents(h.rootHome).filter(event => event.type === 'report/unplaceable').length,
+    2,
+    'a later tick does not name them again',
+  )
 })
 
 test('a tick that outlives two intervals releases the guard instead of skipping forever', async t => {

@@ -1015,13 +1015,15 @@ export function apply(ctx, config = {}) {
    * repeated on account of it.
    */
   const deliveredParked = new Set()
-  function parkUnplaceable(report) {
+  function parkUnplaceable(report, error) {
     if (parkNoted.has(report.assignmentId)) return
     parkNoted.add(report.assignmentId)
     hub.logEvent('report/unplaceable', {
       assignmentId: report.assignmentId,
       parentSessionId: report.parentSessionId,
-      reason: 'the hub knows no workspace for the parent session',
+      reason: error
+        ? `the parent lookup failed: ${describeError(error)}`
+        : 'the hub knows no workspace for the parent session',
     })
   }
 
@@ -1049,10 +1051,11 @@ export function apply(ctx, config = {}) {
   let startedAt = 0
   /**
    * Which run owns the guard, so a `finally` only clears the guard it took.
-   * The tick is synchronous, so a later run cannot start while an earlier one
-   * is still on the stack and the two can never actually meet; this is
-   * insurance for the day a tick awaits something. No test covers it, because
-   * with the tick synchronous the bad outcome is unreachable.
+   * Starting a body bumps this, so a run written off as stuck finds a different
+   * number when it returns and leaves the guard alone. The tick is synchronous,
+   * so reaching that with a newer run still holding the guard would take a tick
+   * that awaits something; no test covers it because the outcome is unreachable
+   * today, and the check is kept as insurance for a tick that does.
    */
   let tickGeneration = 0
   const livenessTick = setInterval(() => {
@@ -1095,9 +1098,18 @@ export function apply(ctx, config = {}) {
    * the failure happened before a workspace was known, the hub records it.
    */
   function recordTickProblem(scoped, type, data) {
+    // A workspace whose store is the thing that failed cannot record its own
+    // failure, so the line falls back to the hub rather than being lost.
+    if (scoped) {
+      try {
+        scoped.logEvent(type, data, 'controller')
+        return
+      } catch {
+        // fall through: the hub keeps the record instead
+      }
+    }
     try {
-      if (scoped) scoped.logEvent(type, data, 'controller')
-      else hub.logEvent(type, data, 'controller')
+      hub.logEvent(type, data, 'controller')
     } catch {
       // The tick's job is to keep running; a lost log line is the lesser harm.
     }
@@ -1208,7 +1220,15 @@ export function apply(ctx, config = {}) {
 
   /** One parked report's delivery attempt. Never throws to the caller. */
   function retryParkedReport(report, placementOf) {
-    const placement = placementOf(report.parentSessionId)
+    let placement
+    try {
+      placement = placementOf(report.parentSessionId)
+    } catch (error) {
+      // A lookup that throws leaves the parent just as unreachable as a hub
+      // that does not know it, so it is named once and the copy is kept.
+      parkUnplaceable(report, error)
+      return
+    }
     const scoped = placement ? hub.get(placement) : null
     if (!scoped) {
       // A parent this hub cannot place will not appear later by itself, and a

@@ -1012,23 +1012,27 @@ export function apply(ctx, config = {}) {
   // Reported entries moved here before the tick starts handing reports over. The
   // rewrite replaces the legacy file whole, so it must not run while a delivery
   // is appending to it.
-  let legacyAdoptedAt = ''
+  let legacyAdoptedAt = null
   function adoptLegacyReports() {
     // A line written after a successful pass — a store that refused a report
     // falls back to this file — would otherwise wait for a restart, so the pass
     // runs again whenever the file has changed since it was last read. A pass
     // that is busy keeps its old stamp and tries again on the next tick.
-    let stamp = 0
+    let stamp = null
     try {
       const info = statSync(join(hub.root, 'undelivered', 'events.jsonl'))
       // Size and time together: a coarse filesystem clock can leave the time
-      // unchanged while a line was appended, and a product of the two would lose
-      // precision long before it is compared.
-      stamp = `${info.mtimeMs}:${info.size}`
+      // unchanged while a line was appended. Both are kept as numbers: comparing
+      // "999999999.5:10" with "1000000000.1:5" as text would call the later file
+      // older and stop reading it.
+      stamp = { mtimeMs: info.mtimeMs, size: info.size }
     } catch {
       return 0
     }
-    if (stamp <= legacyAdoptedAt) return 0
+    if (legacyAdoptedAt) {
+      if (stamp.mtimeMs < legacyAdoptedAt.mtimeMs) return 0
+      if (stamp.mtimeMs === legacyAdoptedAt.mtimeMs && stamp.size <= legacyAdoptedAt.size) return 0
+    }
     try {
       const adopted = hub.adoptLegacyParkedReports()
       // A pass that found nothing to adopt still consumed the file: its lines
@@ -1122,7 +1126,9 @@ export function apply(ctx, config = {}) {
     // other path can speak again if it comes back.
     const parkedIds = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!parkedIds.has(assignmentId)) parkNoted.delete(assignmentId)
-    for (const key of missingSince.keys()) if (!parkedIds.has(key.slice(0, key.lastIndexOf(':')))) missingSince.delete(key)
+    // Pruned by the prefix before the reason: an assignment id may itself carry a
+    // colon, so cutting at the last one would read the reason as part of the id.
+    for (const key of missingSince.keys()) if (!parkedIds.has(key.replace(/:(no-workspace|no-record)$/, ''))) missingSince.delete(key)
     for (const report of parked) {
       const placement = placementOf(report.parentSessionId)
       const scoped = placement ? hub.get(placement) : null
@@ -1184,7 +1190,9 @@ export function apply(ctx, config = {}) {
         // path below. A ledger that still has nothing to say has had its hour:
         // the copy is archived with its reason and named, so the loop ends with
         // an operator able to act instead of a report retried forever.
-        if (late && !late.deliveredAt) {
+        // A record in history is not a delivery waiting to happen: delivering it
+        // again would hand the parent an outcome it already received.
+        if (late && late.live === true && !late.deliveredAt) {
           // The record arrived inside the hour: the copy is retried now rather
           // than waiting out a second grace.
           const { live: _lateLive, ...lateFields } = late

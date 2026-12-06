@@ -398,6 +398,33 @@ test('a line a busy writer put beside the file is folded in, then removed', () =
   }
 })
 
+test('a second outcome in a side file is carried into the main file, not destroyed', () => {
+  const rootHome = mkdtempSync(join(tmpdir(), 'director-side-refused-'))
+  try {
+    const hub = new WorkspaceHub({ root: rootHome })
+    mkdirSync(join(rootHome, 'undelivered'), { recursive: true })
+    writeFileSync(join(rootHome, 'undelivered', 'events.jsonl'), '', 'utf8')
+    // A copy this assignment already holds, worded differently: the store refuses
+    // to replace an outcome the parent may already have read.
+    hub.parkReport({ assignmentId: 'assign_twice', parentSessionId: 'sess-twice', status: 'COMPLETED' })
+    const side = join(rootHome, 'undelivered', 'events.4242.jsonl')
+    writeFileSync(side, JSON.stringify({
+      event: 'child/report',
+      payload: { assignmentId: 'assign_twice', parentSessionId: 'sess-twice', status: 'FAILED' },
+    }) + '\n', 'utf8')
+    // 0 adopted: the store kept the outcome the parent may already have read, and
+    // this line is the second one. Nothing is overwritten either way.
+    assert.equal(hub.adoptLegacyParkedReports(), 0, 'the store already holds this assignment')
+    assert.equal(existsSync(side), false, 'the carrier is removed once its line is in the main file')
+    const kept = readFileSync(join(rootHome, 'undelivered', 'events.jsonl'), 'utf8')
+    assert.match(kept, /assign_twice/, 'the second outcome survives in the main file')
+    const stored = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_twice.json'), 'utf8'))
+    assert.equal(stored.status, 'COMPLETED', 'the first outcome is untouched')
+  } finally {
+    rmSync(rootHome, { recursive: true, force: true })
+  }
+})
+
 test('a migration another process is running reports itself as busy, not as done', () => {
   const rootHome = mkdtempSync(join(tmpdir(), 'director-adopt-busy-'))
   try {

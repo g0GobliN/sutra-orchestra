@@ -1058,11 +1058,12 @@ export function apply(ctx, config = {}) {
       if (!stale) return 0
     }
     try {
-      const adopted = hub.adoptLegacyParkedReports()
-      // A pass that found nothing to adopt still consumed the file: its lines
-      // were read and left where they belong, so the same mtime is not read again.
-      if (adopted !== null) legacyAdoptedAt = stamp
-      return adopted ?? 0
+      const outcome = hub.adoptLegacyParkedReports()
+      // Only a finished pass may stamp: a pass that placed every line it could
+      // still has work it could not place, and its carriers keep that work.
+      // A busy lease is not a pass at all, so it stamps nothing either.
+      if (!outcome?.busy && !outcome?.incomplete) legacyAdoptedAt = stamp
+      return outcome?.adopted ?? 0
     } catch (error) {
       hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
       return 0
@@ -1233,7 +1234,9 @@ export function apply(ctx, config = {}) {
               return null
             }
           })
-          if (delivered?.ok) hub.dropParkedReport(report.assignmentId)
+          // A delivery that re-parked itself wrote a fresh copy: dropping it here
+          // would delete the only copy of an outcome nobody has received.
+          if (delivered?.ok && !delivered?.parked) hub.dropParkedReport(report.assignmentId)
           continue
         }
         hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
@@ -1271,7 +1274,7 @@ export function apply(ctx, config = {}) {
           return null
         }
       })
-      if (delivered?.ok) {
+      if (delivered?.ok && !delivered?.parked) {
         hub.dropParkedReport(report.assignmentId)
         parkNoted.delete(report.assignmentId)
       } else {

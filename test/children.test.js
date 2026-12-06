@@ -323,7 +323,7 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
       JSON.stringify({ event: 'board/event', payload: { whatever: true } }),
     ].join('\n') + '\n', 'utf8')
     // Adoption is a startup step, not a side effect of listing the store.
-    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the old line was adopted once')
+    assert.equal(hub.adoptLegacyParkedReports().adopted, 1, 'the old line was adopted once')
     const reports = hub.parkedReports()
     assert.equal(reports.length, 1, 'the old child report reached the store')
     assert.equal(reports[0].assignmentId, 'assign_old')
@@ -361,7 +361,7 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     assert.equal(keptCopy.status, 'COMPLETED')
     // The kept line stays kept: adoption neither drops it nor rewrites the file
     // again on the next start.
-    assert.equal(reopened.adoptLegacyParkedReports(), 0, 'the disagreeing line is not adopted on the first read')
+    assert.equal(reopened.adoptLegacyParkedReports().adopted, 0, 'the disagreeing line is not adopted on the first read')
     // A kept line is not silent: the operator is told once per start that the
     // store would not take it, which is the difference between kept and ignored.
     assert.match(readFileSync(join(rootHome, 'events.jsonl'), 'utf8'), /report\/adopt-refused/, 'the kept line is reported')
@@ -384,7 +384,7 @@ test('a line a busy writer put beside the file is folded in, then removed', () =
       event: 'child/report',
       payload: { assignmentId: 'assign_side', parentSessionId: 'sess-side', status: 'FAILED' },
     }) + '\n', 'utf8')
-    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the side line was adopted')
+    assert.equal(hub.adoptLegacyParkedReports().adopted, 1, 'the side line was adopted')
     assert.equal(existsSync(side), false, 'the side file is gone once its line is in the store')
     let stored = null
     try {
@@ -416,7 +416,7 @@ test('a second outcome in a side file is carried into the main file, not destroy
     // this line is the second one. Nothing is overwritten either way.
     // The assertion that matters is what the file holds: a 0 return alone would
     // also be what a silently dropped line produces.
-    assert.equal(hub.adoptLegacyParkedReports(), 0, 'the store already holds this assignment')
+    assert.equal(hub.adoptLegacyParkedReports().adopted, 0, 'the store already holds this assignment')
     assert.equal(existsSync(side), false, 'the carrier is removed once its line is in the main file')
     const kept = readFileSync(join(rootHome, 'undelivered', 'events.jsonl'), 'utf8')
     assert.match(kept, /assign_twice/, 'the second outcome survives in the main file')
@@ -439,7 +439,7 @@ test('a side copy of a line the main file keeps leaves with its carrier', () => 
     writeFileSync(join(rootHome, 'undelivered', 'events.jsonl'), same + '\n', 'utf8')
     const side = join(rootHome, 'undelivered', 'events.7777.jsonl')
     writeFileSync(side, same + '\n', 'utf8')
-    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the shared outcome is adopted once')
+    assert.equal(hub.adoptLegacyParkedReports().adopted, 1, 'the shared outcome is adopted once')
     assert.equal(existsSync(side), false, 'the carrier goes once the main file holds the line')
     const kept = readFileSync(join(rootHome, 'undelivered', 'events.jsonl'), 'utf8')
     assert.equal(kept.includes('assign_twin'), false, 'the adopted line leaves the main file')
@@ -461,7 +461,7 @@ test('one unreadable side file does not take the readable ones with it', () => {
     // A directory named like a carrier cannot be read as a file; the readable one
     // beside it must still be adopted.
     mkdirSync(join(rootHome, 'undelivered', 'events.2222.jsonl'))
-    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the readable carrier was adopted')
+    assert.equal(hub.adoptLegacyParkedReports().adopted, 1, 'the readable carrier was adopted')
     assert.equal(existsSync(join(rootHome, 'undelivered', 'events.1111.jsonl')), false)
     assert.equal(existsSync(join(rootHome, 'undelivered', 'events.2222.jsonl')), true, 'the unreadable carrier stays')
   } finally {
@@ -478,11 +478,11 @@ test('a migration another process is running reports itself as busy, not as done
       JSON.stringify({ event: 'child/report', payload: { assignmentId: 'assign_busy', status: 'COMPLETED' } }) + '\n', 'utf8')
     // Another live process holds the lease this host can see.
     writeFileSync(join(rootHome, 'undelivered', '.adopt'), `${hostname()} ${process.pid} ${Date.now()}`, 'utf8')
-    assert.equal(hub.adoptLegacyParkedReports(), null, 'a busy migration is not a finished one')
+    assert.deepEqual(hub.adoptLegacyParkedReports(), { busy: true }, 'a busy migration is not a finished one')
     assert.equal(hub.parkedReports().length, 0, 'nothing was adopted while the lease was held')
     // The holder releases, and the next attempt finishes the job.
     rmSync(join(rootHome, 'undelivered', '.adopt'), { force: true })
-    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the next attempt adopts the line')
+    assert.equal(hub.adoptLegacyParkedReports().adopted, 1, 'the next attempt adopts the line')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

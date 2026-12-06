@@ -782,11 +782,26 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
   assert.equal(undroppable.length, 1, 'the failed unlink is named')
   assert.match(undroppable[0].data.error, /read-only/)
 
-  // The copy is still on disk, and no later tick may hand it over again — not
-  // the next one, and not the one after that.
-  assert.equal(hub.parkedReports().length, 1, 'the file is still there')
+  // The copy is still on disk but marked delivered, so it leaves the retry
+  // queue — not for the next tick, and not for the one after that.
+  assert.equal(hub.parkedReports().length, 0, 'the delivered copy leaves the queue')
   assert.doesNotThrow(() => tick(h, 3))
   assert.equal(attempts, 1, 'a delivered report is never delivered a second time')
+
+  // The mark lives in the file, so a restart that loses every in-memory set
+  // still refuses to hand the same report over again.
+  const restarted = new (hub.constructor)({ root: h.rootHome })
+  assert.equal(restarted.parkedReports().length, 0, 'a fresh hub also leaves it alone')
+  let afterRestart = 0
+  const freshDeliver = restarted.deliverReport
+  restarted.deliverReport = function counted(report) {
+    afterRestart += 1
+    return freshDeliver.call(this, report)
+  }
+  hub.parkedReports = () => restarted.parkedReports()
+  hub.deliverReport = restarted.deliverReport
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(afterRestart, 0, 'the restart still knows the parent already has it')
 })
 
 test('a drop that succeeds is not recorded as a failure', async t => {

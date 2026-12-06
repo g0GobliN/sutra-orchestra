@@ -1009,12 +1009,6 @@ export function apply(ctx, config = {}) {
   // is built once, outside the tick, because a set rebuilt inside it would
   // forget what it had already said.
   const parkNoted = new Set()
-  /**
-   * Assignment ids whose report the parent already received but whose parked
-   * file could not be removed. The file is bookkeeping; the delivery is not
-   * repeated on account of it.
-   */
-  const deliveredParked = new Set()
   function parkUnplaceable(report, error) {
     if (parkNoted.has(report.assignmentId)) return
     parkNoted.add(report.assignmentId)
@@ -1166,11 +1160,7 @@ export function apply(ctx, config = {}) {
     // A copy whose unlink failed is still on disk but already delivered, so it
     // leaves the retry queue until its file is gone. Forgetting it while the
     // file is still there would hand the parent the same report again.
-    const onDisk = new Set(parked.map(report => report.assignmentId))
-    for (const assignmentId of deliveredParked) {
-      if (!onDisk.has(assignmentId)) deliveredParked.delete(assignmentId)
-    }
-    const retryable = parked.filter(report => !deliveredParked.has(report.assignmentId))
+    const retryable = parked
     const stillParked = new Set(retryable.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
     // Bounded by the queue, always: an id this tick drops is forgotten here, and
@@ -1264,9 +1254,20 @@ export function apply(ctx, config = {}) {
       try {
         hub.dropParkedReport(report.assignmentId)
       } catch (error) {
-        // Only a drop that failed leaves the file behind, and only then is the
-        // memory needed; recording it on success would leak an id per report.
-        deliveredParked.add(report.assignmentId)
+        // The parent has the report, so the file must never be read as still
+        // waiting. The mark goes into the file because this process may not be
+        // the one that retries: an in-memory list would forget on restart and
+        // hand the same report over again.
+        try {
+          hub.markParkedReportDelivered(report.assignmentId)
+        } catch (markingError) {
+          // Without the mark the copy stays queued, so name both reasons.
+          recordTickProblem(scoped, 'report/undeliverable-marker', {
+            assignmentId: report.assignmentId,
+            error: describeError(error),
+            markingError: describeError(markingError),
+          })
+        }
         recordTickProblem(scoped, 'report/undroppable', {
           assignmentId: report.assignmentId,
           error: describeError(error),

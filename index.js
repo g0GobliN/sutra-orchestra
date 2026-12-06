@@ -1083,8 +1083,19 @@ export function apply(ctx, config = {}) {
       if (!scoped) {
         // A parent this hub cannot place will not appear later by itself, and a
         // silent `continue` would hide it forever. Name it once and keep the
-        // durable copy so an operator can still act on it.
+        // durable copy so an operator can still act on it — but not forever:
+        // after the same grace an unplaceable report is archived beside the
+        // ones whose ledger record never arrived.
         parkUnplaceable(report)
+        const firstSeen = missingSince.get(report.assignmentId) ?? Date.now()
+        missingSince.set(report.assignmentId, firstSeen)
+        if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
+        missingSince.delete(report.assignmentId)
+        hub.archiveParkedReport(report.assignmentId, 'no-workspace')
+        scoped.logEvent('report/orphaned', {
+          assignmentId: report.assignmentId,
+          reason: 'the parent session never resolved to a workspace',
+        }, 'controller')
         continue
       }
       // The parked copy carries the assignment id, not the ledger record. Two
@@ -1121,12 +1132,10 @@ export function apply(ctx, config = {}) {
         continue
       }
       missingSince.delete(report.assignmentId)
-      // The ledger owns identity, the parked copy owns the outcome it wrote. The
-      // record decides where the report belongs and whether it was delivered; it
-      // does not rewrite what the child said.
-      // Identity and delivery come from the record; the outcome text is the
-      // child's own words, which the ledger never rewrites.
-      const outcome = { ...report, ...record, report: report.report ?? record.report, status: report.status ?? record.status }
+      // Identity and delivery come from the record; every outcome field stays
+      // the child's own words. The record may have been trimmed or moved on,
+      // so it is the weaker source for anything the report already says.
+      const outcome = { ...record, ...report, assignmentId: record.assignmentId ?? report.assignmentId }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

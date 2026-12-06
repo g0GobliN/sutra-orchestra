@@ -5,7 +5,7 @@
  * originating session, distinct per ending, and durable across a restart.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -345,6 +345,11 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     const reopened = new WorkspaceHub({ root: rootHome })
     assert.equal(reopened.parkedReports().length, 1, 'the same root still holds exactly one report')
     assert.match(readFileSync(legacy, 'utf8'), /assign_old/, 'a disagreeing line is kept, never dropped')
+    // One copy, and it is the outcome that was actually delivered: a second
+    // outcome for the same assignment must not overwrite the first silently.
+    const kept = readdirSync(join(rootHome, 'reports', 'parked')).filter(name => name.startsWith('assign_old'))
+    assert.deepEqual(kept, ['assign_old.json'], 'the disagreeing line did not become a second copy')
+    assert.equal(JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_old.json'), 'utf8')).status, 'COMPLETED')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

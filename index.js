@@ -1058,6 +1058,11 @@ export function apply(ctx, config = {}) {
    * today, and the check is kept as insurance for a tick that does.
    */
   let tickGeneration = 0
+  // The body below is synchronous: nothing it calls waits, so a callback always
+  // finishes before the timer can fire again and `ticking` is only ever true
+  // for a re-entrant call, which cannot happen. The guard and the stuck release
+  // are therefore insurance for a tick that someday awaits; while it does not,
+  // freeing the guard cannot put a second body on top of a running one.
   const livenessTick = setInterval(() => {
     if (ticking) {
       // A tick that never returns would otherwise skip for the life of the
@@ -1156,6 +1161,10 @@ export function apply(ctx, config = {}) {
       // Without the list there is nothing to retry, but the tick still ends
       // cleanly and the durable copies stay where they are.
       recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
+      // The ledger cannot be pruned against a list that could not be read, but
+      // it must not survive the outage either: a report dropped while the list
+      // was unreadable would otherwise keep its id for the life of the process.
+      parkNoted.clear()
       return
     }
     // Anyone may deliver a copy (a request path, another host), so the memory of

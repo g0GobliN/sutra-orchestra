@@ -1012,7 +1012,7 @@ export function apply(ctx, config = {}) {
   // Reported entries moved here before the tick starts handing reports over. The
   // rewrite replaces the legacy file whole, so it must not run while a delivery
   // is appending to it.
-  let legacyAdoptedAt = 0
+  let legacyAdoptedAt = ''
   function adoptLegacyReports() {
     // A line written after a successful pass — a store that refused a report
     // falls back to this file — would otherwise wait for a restart, so the pass
@@ -1022,8 +1022,9 @@ export function apply(ctx, config = {}) {
     try {
       const info = statSync(join(hub.root, 'undelivered', 'events.jsonl'))
       // Size and time together: a coarse filesystem clock can leave the time
-      // unchanged while a line was appended.
-      stamp = info.mtimeMs * 1e6 + info.size
+      // unchanged while a line was appended, and a product of the two would lose
+      // precision long before it is compared.
+      stamp = `${info.mtimeMs}:${info.size}`
     } catch {
       return 0
     }
@@ -1183,7 +1184,24 @@ export function apply(ctx, config = {}) {
         // path below. A ledger that still has nothing to say has had its hour:
         // the copy is archived with its reason and named, so the loop ends with
         // an operator able to act instead of a report retried forever.
-        if (late && !late.deliveredAt) continue
+        if (late && !late.deliveredAt) {
+          // The record arrived inside the hour: the copy is retried now rather
+          // than waiting out a second grace.
+          const { live: _lateLive, ...lateFields } = late
+          const outcome = { ...lateFields, ...report, assignmentId: late.assignmentId ?? report.assignmentId }
+          const delivered = storage.run(scopeOfCompany(scoped), () => {
+            try {
+              return deliverAssignment(outcome)
+            } catch (error) {
+              try {
+                scoped.logEvent('report/retry-failed', { assignmentId: report.assignmentId, error: String(error?.message ?? error) }, 'controller')
+              } catch { /* the durable copy is the record */ }
+              return null
+            }
+          })
+          if (delivered?.ok) hub.dropParkedReport(report.assignmentId)
+          continue
+        }
         hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
         scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue

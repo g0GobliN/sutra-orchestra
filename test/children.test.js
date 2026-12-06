@@ -386,7 +386,12 @@ test('a line a busy writer put beside the file is folded in, then removed', () =
     }) + '\n', 'utf8')
     assert.equal(hub.adoptLegacyParkedReports(), 1, 'the side line was adopted')
     assert.equal(existsSync(side), false, 'the side file is gone once its line is in the store')
-    const stored = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_side.json'), 'utf8'))
+    let stored = null
+    try {
+      stored = JSON.parse(readFileSync(join(rootHome, 'reports', 'parked', 'assign_side.json'), 'utf8'))
+    } catch (error) {
+      assert.fail(`the adopted side report is unreadable: ${error.message}`)
+    }
     assert.equal(stored.status, 'FAILED')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })

@@ -1226,11 +1226,11 @@ export function apply(ctx, config = {}) {
       // unlink must not turn a delivered report into a second delivery, so the
       // failure is named and the copy is left for the ledger check to clear.
       try {
-        // Read it before dropping: once the file is gone, only this in-memory
-        // set can tell the next tick that the parent already has this report.
-        deliveredParked.add(report.assignmentId)
         hub.dropParkedReport(report.assignmentId)
       } catch (error) {
+        // Only a drop that failed leaves the file behind, and only then is the
+        // memory needed; recording it on success would leak an id per report.
+        deliveredParked.add(report.assignmentId)
         recordTickProblem(scoped, 'report/undroppable', {
           assignmentId: report.assignmentId,
           error: describeError(error),

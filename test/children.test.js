@@ -744,3 +744,20 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(attempts, 1, 'a delivered report is never delivered a second time')
 })
+
+test('a drop that succeeds is not recorded as a failure', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-clean-drop'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  const store = hub.get(placementOf(h.workspace))
+  const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...record, status: 'COMPLETED', text: 'delivered cleanly' })
+
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(hub.parkedReports().length, 0, 'the copy is gone')
+  const undroppable = [...storeEvents(h.home), ...hubEvents(h.rootHome)].filter(event => event.type === 'report/undroppable')
+  // The flag that keeps a failed copy from being re-delivered must stay clean on
+  // the ordinary path; only a throwing drop may set it.
+  assert.equal(undroppable.length, 0, 'nothing failed, so nothing is remembered as undroppable')
+})

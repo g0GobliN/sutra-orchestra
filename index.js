@@ -1157,6 +1157,10 @@ export function apply(ctx, config = {}) {
         }
         if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
         missingSince.delete(waitKey)
+        // Absence was never proof of delivery, so the copy is only archived when
+        // the ledger still has nothing to say about it at the end of the grace.
+        const late = scoped.assignmentById(report.assignmentId)
+        if (late && !late.deliveredAt) continue
         hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
         scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue

@@ -1119,6 +1119,7 @@ export function apply(ctx, config = {}) {
         if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
         missingSince.delete(waitKey)
         hub.archiveParkedReport(report.assignmentId, 'no-workspace')
+        parkNoted.delete(report.assignmentId)
         hub.logEvent('report/orphaned', {
           assignmentId: report.assignmentId,
           reason: 'the parent session never resolved to a workspace',
@@ -1160,7 +1161,7 @@ export function apply(ctx, config = {}) {
         scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue
       }
-      missingSince.delete(report.assignmentId)
+      for (const key of missingSince.keys()) if (key.startsWith(`${report.assignmentId}:`)) missingSince.delete(key)
       // Identity and delivery come from the record; every outcome field stays
       // the child's own words. The record may have been trimmed or moved on,
       // so it is the weaker source for anything the report already says.

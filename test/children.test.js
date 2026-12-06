@@ -362,6 +362,9 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
     // The kept line stays kept: adoption neither drops it nor rewrites the file
     // again on the next start.
     assert.equal(reopened.adoptLegacyParkedReports(), 0, 'a kept line is not adopted twice')
+    // A kept line is not silent: the operator is told once per start that the
+    // store would not take it, which is the difference between kept and ignored.
+    assert.match(readFileSync(join(rootHome, 'events.jsonl'), 'utf8'), /report\/adopt-refused/, 'the kept line is reported')
     assert.match(readFileSync(legacy, 'utf8'), /"status":"FAILED"/, 'the kept line survives a third adoption')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })

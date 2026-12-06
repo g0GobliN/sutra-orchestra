@@ -1009,6 +1009,12 @@ export function apply(ctx, config = {}) {
   // is built once, outside the tick, because a set rebuilt inside it would
   // forget what it had already said.
   const parkNoted = new Set()
+  /**
+   * Last resort for a delivered copy whose file could not be marked: the parent
+   * has the report, so this process must not hand it over again. Empty in the
+   * ordinary case, where the mark lives in the file and survives a restart.
+   */
+  const deliveredParked = new Set()
   function parkUnplaceable(report, error) {
     if (parkNoted.has(report.assignmentId)) return
     parkNoted.add(report.assignmentId)
@@ -1149,6 +1155,9 @@ export function apply(ctx, config = {}) {
       // Without the list there is nothing to retry, but the tick still ends
       // cleanly and the durable copies stay where they are.
       recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
+      // The retry queue is unknown, so nothing can be filtered this tick; the
+      // last-resort ledger is cleared by the prune of the next readable one.
+      if (deliveredParked.size > 0 && hub.deliveredParkedReports().length === 0) deliveredParked.clear()
       // The naming ledger is left alone: clearing it would name every report
       // again once the list is readable, and the normal prune removes the ids
       // of reports that left the queue during the outage on that same tick.
@@ -1160,7 +1169,7 @@ export function apply(ctx, config = {}) {
     // A copy whose unlink failed is still on disk but already delivered, so it
     // leaves the retry queue until its file is gone. Forgetting it while the
     // file is still there would hand the parent the same report again.
-    const retryable = parked
+    const retryable = parked.filter(report => !deliveredParked.has(report.assignmentId))
     const stillParked = new Set(retryable.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!stillParked.has(assignmentId)) parkNoted.delete(assignmentId)
     // Bounded by the queue, always: an id this tick drops is forgotten here, and
@@ -1175,6 +1184,41 @@ export function apply(ctx, config = {}) {
           error: describeError(error),
         })
       }
+    }
+
+    // A copy held back only by this process owes its file the durable mark: a
+    // restart would not know the parent already has it. Retry that write every
+    // tick, and forget the id once the file carries the mark or is gone.
+    for (const assignmentId of deliveredParked) {
+      try {
+        hub.markParkedReportDelivered(assignmentId)
+        hub.dropParkedReport(assignmentId)
+        deliveredParked.delete(assignmentId)
+      } catch {
+        // Still unwritable: keeping the id is what stops a second delivery.
+      }
+    }
+
+    // A copy whose unlink failed is out of the queue but still on disk. Its
+    // content is bookkeeping — the delivery is recorded in `reports/` and the
+    // event log — so it is cleared here rather than left to pile up.
+    try {
+      hub.purgeDeliveredParkedReports()
+      // The last-resort ledger may forget an id only once its file is gone:
+      // clearing it wholesale would let a copy whose mark could not be written
+      // be handed over a second time. The two readers together cover every file
+      // on disk, marked delivered or not.
+      if (deliveredParked.size > 0) {
+        const onDisk = new Set([
+          ...hub.parkedReports().map(report => report.assignmentId),
+          ...hub.deliveredParkedReports().map(report => report.assignmentId),
+        ])
+        for (const assignmentId of deliveredParked) {
+          if (!onDisk.has(assignmentId)) deliveredParked.delete(assignmentId)
+        }
+      }
+    } catch (error) {
+      recordTickProblem(null, 'tick/purge-failed', { error: describeError(error) })
     }
   }
 
@@ -1261,7 +1305,10 @@ export function apply(ctx, config = {}) {
         try {
           hub.markParkedReportDelivered(report.assignmentId)
         } catch (markingError) {
-          // Without the mark the copy stays queued, so name both reasons.
+          // The parent already has this report, so this process must not hand it
+          // over again even though the file cannot say so: the mark failing is
+          // the one case where memory has to stand in for the file.
+          deliveredParked.add(report.assignmentId)
           recordTickProblem(scoped, 'report/undeliverable-marker', {
             assignmentId: report.assignmentId,
             error: describeError(error),

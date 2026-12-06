@@ -774,7 +774,10 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
     attempts += 1
     return deliver.call(this, report)
   }
+  // Both removals fail, so the file really does outlive its delivery.
   hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
+  const purge = hub.purgeDeliveredParkedReports
+  hub.purgeDeliveredParkedReports = () => { throw new Error('the parked directory is read-only') }
 
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(attempts, 1, 'the parent receives the report once')
@@ -784,7 +787,8 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
 
   // The copy is still on disk but marked delivered, so it leaves the retry
   // queue — not for the next tick, and not for the one after that.
-  assert.equal(hub.parkedReports().length, 0, 'the delivered copy leaves the queue')
+  assert.equal(hub.deliveredParkedReports().length, 1, 'the delivered copy is still on disk')
+  assert.equal(hub.parkedReports().length, 0, 'but it leaves the retry queue')
   assert.doesNotThrow(() => tick(h, 3))
   assert.equal(attempts, 1, 'a delivered report is never delivered a second time')
 
@@ -802,6 +806,53 @@ test('a copy that cannot be unlinked is not delivered a second time', async t =>
   hub.deliverReport = restarted.deliverReport
   assert.doesNotThrow(() => tick(h, 1))
   assert.equal(afterRestart, 0, 'the restart still knows the parent already has it')
+
+  // A copy that could not be removed is cleared as soon as the directory lets
+  // it go, so it does not pile up for the life of the store.
+  hub.purgeDeliveredParkedReports = purge
+  hub.parkedReports = restarted.parkedReports.bind(restarted)
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(restarted.deliveredParkedReports().length, 0, 'the leftover file is cleared')
+  assert.equal(afterRestart, 0, 'and clearing it delivered nothing')
+})
+
+test('a copy that cannot even be marked is still not delivered twice', async t => {
+  const h = tickingHarness(t)
+  const parent = 'session-tick-unmarkable'
+  const { started } = await spawnChild(h, parent)
+  const hub = h.hub
+  const store = hub.get(placementOf(h.workspace))
+  const record = store.openAssignment({ childId: started.childId, parentSessionId: parent, stage: 'implement' })
+  hub.parkReport({ ...record, status: 'COMPLETED', text: 'delivered but unmarkable' })
+
+  const deliver = hub.deliverReport
+  let attempts = 0
+  hub.deliverReport = function counted(report) {
+    attempts += 1
+    return deliver.call(this, report)
+  }
+  // Neither removal nor marking works: the file cannot say the parent has it.
+  const drop = hub.dropParkedReport
+  const mark = hub.markParkedReportDelivered
+  hub.dropParkedReport = () => { throw new Error('the parked directory is read-only') }
+  hub.markParkedReportDelivered = () => { throw new Error('the parked file cannot be rewritten') }
+
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(attempts, 1, 'the parent receives the report once')
+  const marker = storeEvents(h.home).filter(event => event.type === 'report/undeliverable-marker')
+  assert.equal(marker.length, 1, 'the unmarkable copy is named')
+  assert.match(marker[0].data.markingError, /cannot be rewritten/)
+
+  // The file still looks queued, so memory has to carry the fact.
+  assert.doesNotThrow(() => tick(h, 3))
+  assert.equal(attempts, 1, 'this process still refuses to hand it over twice')
+
+  // Once marking works again the durable form takes over.
+  hub.dropParkedReport = drop
+  hub.markParkedReportDelivered = mark
+  assert.doesNotThrow(() => tick(h, 1))
+  assert.equal(attempts, 1, 'and the durable mark takes over')
+  assert.equal(hub.parkedReports().length, 0, 'the queue is empty once the mark lands')
 })
 
 test('a drop that succeeds is not recorded as a failure', async t => {

@@ -1097,12 +1097,13 @@ export function apply(ctx, config = {}) {
         continue
       }
       if (!record) {
-        // A record is removed from the ledger only after its report was
-        // delivered, so a copy with no record left behind is the remains of an
-        // earlier delivery, not an outcome waiting to be handed over.
-        hub.dropParkedReport(report.assignmentId)
-        parkNoted.delete(report.assignmentId)
-        scoped.logEvent('report/stale', { assignmentId: report.assignmentId, reason: 'the ledger holds no settled assignment for this report' }, 'controller')
+        // Absence is not proof of delivery: a trimmed ledger drops records for
+        // many reasons. The copy stays, and an operator is told once that this
+        // outcome cannot be matched to an assignment.
+        if (!parkNoted.has(report.assignmentId)) {
+          parkNoted.add(report.assignmentId)
+          scoped.logEvent('report/no-record', { assignmentId: report.assignmentId, reason: 'the ledger holds no assignment for this report' }, 'controller')
+        }
         continue
       }
       const outcome = { ...record, ...report, workspaceId: record.workspaceId ?? report.workspaceId }
@@ -1127,9 +1128,12 @@ export function apply(ctx, config = {}) {
         hub.dropParkedReport(report.assignmentId)
         parkNoted.delete(report.assignmentId)
       } else {
-        // The copy stays, so the next tick tries again; forgetting the name
-        // here is what lets a failure that outlives one tick be reported.
-        parkNoted.delete(report.assignmentId)
+        // The copy stays and the next tick tries again. A failure that keeps
+        // failing is named once, so it is visible without flooding the log.
+        if (!parkNoted.has(report.assignmentId)) {
+          parkNoted.add(report.assignmentId)
+          scoped.logEvent('report/retry-pending', { assignmentId: report.assignmentId, reason: delivered?.reason ?? 'the parent did not accept the report' }, 'controller')
+        }
       }
     }
   }, 60 * 1000)

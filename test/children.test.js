@@ -427,6 +427,27 @@ test('a second outcome in a side file is carried into the main file, not destroy
   }
 })
 
+test('a side copy of a line the main file keeps leaves with its carrier', () => {
+  const rootHome = mkdtempSync(join(tmpdir(), 'director-side-twin-'))
+  try {
+    const hub = new WorkspaceHub({ root: rootHome })
+    mkdirSync(join(rootHome, 'undelivered'), { recursive: true })
+    const same = JSON.stringify({
+      event: 'child/report',
+      payload: { assignmentId: 'assign_twin', parentSessionId: 'sess-twin', status: 'COMPLETED' },
+    })
+    writeFileSync(join(rootHome, 'undelivered', 'events.jsonl'), same + '\n', 'utf8')
+    const side = join(rootHome, 'undelivered', 'events.7777.jsonl')
+    writeFileSync(side, same + '\n', 'utf8')
+    assert.equal(hub.adoptLegacyParkedReports(), 1, 'the shared outcome is adopted once')
+    assert.equal(existsSync(side), false, 'the carrier goes once the main file holds the line')
+    const kept = readFileSync(join(rootHome, 'undelivered', 'events.jsonl'), 'utf8')
+    assert.equal(kept.includes('assign_twin'), false, 'the adopted line leaves the main file')
+  } finally {
+    rmSync(rootHome, { recursive: true, force: true })
+  }
+})
+
 test('one unreadable side file does not take the readable ones with it', () => {
   const rootHome = mkdtempSync(join(tmpdir(), 'director-side-partial-'))
   try {

@@ -1009,6 +1009,12 @@ export function apply(ctx, config = {}) {
   // is built once, outside the tick, because a set rebuilt inside it would
   // forget what it had already said.
   const parkNoted = new Set()
+  // When a copy was first seen without a ledger record. It has to outlive one
+  // tick, or the grace period below could never elapse.
+  const missingSince = new Map()
+  // How long a copy may sit without a ledger record before it leaves the loop;
+  // its bytes are archived, so this only decides when retrying stops.
+  const MISSING_RECORD_GRACE_MS = 60 * 60 * 1000
   function parkUnplaceable(report) {
     if (parkNoted.has(report.assignmentId)) return
     parkNoted.add(report.assignmentId)
@@ -1060,11 +1066,6 @@ export function apply(ctx, config = {}) {
       return placements.get(sessionId)
     }
 
-    // How long a copy may sit without a ledger record before it leaves the loop;
-    // its bytes are archived, so this only decides when retrying stops.
-    const MISSING_RECORD_GRACE_MS = 60 * 60 * 1000
-    const missingSince = new Map()
-
     // Parked reports are global, but delivery must run in the parent's
     // workspace scope because the company facade is scope-dependent. The hub
     // mutation that removes a delivered copy happens after that scope closes:
@@ -1075,6 +1076,7 @@ export function apply(ctx, config = {}) {
     // other path can speak again if it comes back.
     const parkedIds = new Set(parked.map(report => report.assignmentId))
     for (const assignmentId of parkNoted) if (!parkedIds.has(assignmentId)) parkNoted.delete(assignmentId)
+    for (const assignmentId of missingSince.keys()) if (!parkedIds.has(assignmentId)) missingSince.delete(assignmentId)
     for (const report of parked) {
       const placement = placementOf(report.parentSessionId)
       const scoped = placement ? hub.get(placement) : null
@@ -1122,7 +1124,9 @@ export function apply(ctx, config = {}) {
       // The ledger owns identity, the parked copy owns the outcome it wrote. The
       // record decides where the report belongs and whether it was delivered; it
       // does not rewrite what the child said.
-      const outcome = { ...record, ...report, assignmentId: record.assignmentId, workspaceId: record.workspaceId ?? report.workspaceId }
+      // Identity and delivery come from the record; the outcome text is the
+      // child's own words, which the ledger never rewrites.
+      const outcome = { ...report, ...record, report: report.report ?? record.report, status: report.status ?? record.status }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

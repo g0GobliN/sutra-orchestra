@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { ASSIGNMENT_OUTCOMES, DEFAULT_CONFIG, resolveHome } from './lib/core.js'
 import { WorkspaceHub, createCompanyFacade } from './lib/hub.js'
@@ -1012,20 +1012,24 @@ export function apply(ctx, config = {}) {
   // Reported entries moved here before the tick starts handing reports over. The
   // rewrite replaces the legacy file whole, so it must not run while a delivery
   // is appending to it.
-  let legacyAdopted = false
+  let legacyAdoptedAt = 0
   function adoptLegacyReports() {
-    // Once per process. `parkUndelivered` writes a child report straight to the
-    // store now, so nothing new can appear in the legacy file behind this call;
-    // repeating it would only re-report the same kept line every minute.
-    if (legacyAdopted) return 0
+    // A line written after a successful pass — a store that refused a report
+    // falls back to this file — would otherwise wait for a restart, so the pass
+    // runs again whenever the file has changed since it was last read. A pass
+    // that is busy keeps its old stamp and tries again on the next tick.
+    let stamp = 0
+    try {
+      stamp = statSync(join(hub.root, 'undelivered', 'events.jsonl')).mtimeMs
+    } catch {
+      return 0
+    }
+    if (stamp <= legacyAdoptedAt) return 0
     try {
       const adopted = hub.adoptLegacyParkedReports()
-      // `null` means another process holds the migration: that is not "done",
-      // and this process must try again on its next tick.
-      legacyAdopted = adopted !== null
+      if (adopted !== null) legacyAdoptedAt = stamp
       return adopted ?? 0
     } catch (error) {
-      legacyAdopted = false
       hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
       return 0
     }

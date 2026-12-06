@@ -359,6 +359,10 @@ test('a report parked before there was a store is adopted, not orphaned', () => 
       assert.fail(`the kept report is unreadable: ${error.message}`)
     }
     assert.equal(after.status, 'COMPLETED')
+    // The kept line stays kept: adoption neither drops it nor rewrites the file
+    // again on the next start.
+    assert.equal(reopened.adoptLegacyParkedReports(), 0, 'a kept line is not adopted twice')
+    assert.match(readFileSync(legacy, 'utf8'), /"status":"FAILED"/, 'the kept line survives a third adoption')
   } finally {
     rmSync(rootHome, { recursive: true, force: true })
   }

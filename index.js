@@ -1012,10 +1012,13 @@ export function apply(ctx, config = {}) {
   // Reported entries moved here before the tick starts handing reports over. The
   // rewrite replaces the legacy file whole, so it must not run while a delivery
   // is appending to it.
-  try {
-    hub.adoptLegacyParkedReports()
-  } catch (error) {
-    hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
+  function adoptLegacyReports() {
+    try {
+      return hub.adoptLegacyParkedReports()
+    } catch (error) {
+      hub.logEvent('report/adopt-failed', { error: String(error?.message ?? error) }, 'plugin')
+      return 0
+    }
   }
   // When a copy was first seen without a ledger record. It has to outlive one
   // tick, or the grace period below could never elapse.
@@ -1078,7 +1081,16 @@ export function apply(ctx, config = {}) {
     // workspace scope because the company facade is scope-dependent. The hub
     // mutation that removes a delivered copy happens after that scope closes:
     // the parked store belongs to the hub, not to a company.
-    const parked = hub.parkedReports()
+    // A line the store refused is appended to the legacy file by
+    // `parkUndelivered`, so the file is read before every pass — between
+    // passes nothing is being handed over, which is when the rewrite is safe.
+    adoptLegacyReports()
+    const seen = new Set()
+    const parked = hub.parkedReports().filter(report => {
+      if (seen.has(report.assignmentId)) return false
+      seen.add(report.assignmentId)
+      return true
+    })
     // `parkNoted` remembers what this process has already named, so it is pruned
     // against the copies still on disk: a copy delivered (or cleaned up) by any
     // other path can speak again if it comes back.

@@ -1004,50 +1004,360 @@ export function apply(ctx, config = {}) {
     if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
   })
 
+  // One line per parked report whose parent cannot be placed, so an operator
+  // sees it without the tick re-logging the same report every minute. The set
+  // is built once, outside the tick, because a set rebuilt inside it would
+  // forget what it had already said.
+  const parkNoted = new Set()
+  /**
+   * Last resort for a delivered copy whose file could not be marked: the parent
+   * has the report, so this process must not hand it over again. Empty in the
+   * ordinary case, where the mark lives in the file and survives a restart.
+   */
+  const deliveredParked = new Set()
+  function parkUnplaceable(report, error) {
+    if (parkNoted.has(report.assignmentId)) return
+    parkNoted.add(report.assignmentId)
+    hub.logEvent('report/unplaceable', {
+      assignmentId: report.assignmentId,
+      parentSessionId: report.parentSessionId,
+      reason: error
+        ? `the parent lookup failed: ${describeError(error)}`
+        : 'the hub knows no workspace for the parent session',
+    })
+  }
+
   // Not every host emits `subagent/progress`, so a running worker can look
   // dead while it is simply thinking. One slow ticker proves liveness: it
   // renews the company heartbeat (which keeps the slot from being reconciled
   // away) and moves the card's clock, so the board shows an agent at work
   // instead of a card that went quiet. Sixty seconds is slow enough to cost
   // nothing and fast enough that a card never reads as stale.
+  //
+  // The tick is the one place where a single bad record could take the whole
+  // host down: it runs on a timer, outside any request, so an escaping throw
+  // becomes an uncaughtException. Every unit of work below is therefore
+  // isolated on its own, and a failure is logged rather than propagated. A
+  // tick that is still running when the next one fires is skipped, so a slow
+  // workspace cannot stack ticks on top of each other.
+  // Ownership of the running tick is the run's own object, not a flag: only the
+  // run holding it clears it, so a body that resumes late can never free the
+  // guard of a newer one.
+  //
+  // The body runs only from the interval and is synchronous, so today two ticks
+  // cannot overlap and the guard does not fire. It stays because not overlapping
+  // is a requirement rather than an accident of the current code: the day the
+  // body awaits anything, or a second caller asks for a catch-up run, the guard
+  // is already in place and needs no change to start working. One comparison per
+  // minute is a fair price for the requirement surviving a refactor.
+  let running = null
   const livenessTick = setInterval(() => {
+    if (running) {
+      recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running' })
+      return
+    }
+    const mine = {}
+    running = mine
+    try {
+      runLivenessTick()
+    } catch (error) {
+      // Last resort: an error this far up would otherwise kill the process.
+      recordTickProblem(null, 'tick/failed', { error: describeError(error) })
+    } finally {
+      if (running === mine) running = null
+    }
+  }, 60 * 1000)
+
+  /** A message safe to log: an error's text, never the error object itself. */
+  function describeError(error) {
+    return String(error?.message ?? error)
+  }
+
+  /**
+   * Log a problem without letting the log itself become one more failure.
+   * `scoped` is the workspace whose company store should carry the line; when
+   * the failure happened before a workspace was known, the hub records it.
+   */
+  function recordTickProblem(scoped, type, data) {
+    // A workspace whose store is the thing that failed cannot record its own
+    // failure, so the line falls back to the hub rather than being lost.
+    if (scoped) {
+      try {
+        scoped.logEvent(type, data, 'controller')
+        return
+      } catch {
+        // fall through: the hub keeps the record instead
+      }
+    }
+    try {
+      hub.logEvent(type, data, 'controller')
+    } catch {
+      // The tick's job is to keep running; a lost log line is the lesser harm.
+    }
+  }
+
+  /**
+   * Renew every workspace's clock and retry the reports parked for delivery.
+   * Each workspace and each parked report is handled in isolation, so one
+   * broken store or one undeliverable report leaves the rest of the tick
+   * working. Nothing here throws.
+   */
+  function runLivenessTick() {
     // No request context exists on a ticker, so the loop asks the hub for every
     // workspace and enters each one explicitly. A folder's slots are renewed by
     // its own store only.
     for (const scoped of hub.list()) {
-      storage.run(scopeOfCompany(scoped), () => {
-        // A card that is no longer running must not keep a slot, whatever the
-        // worker registry says: finish, cancel and requeue all release here.
-        scoped.releaseClosedWorkers()
-        for (const worker of scoped.workers.active) {
-          if (!worker?.taskId) continue
-          // A registry restored from disk describes children of an earlier host
-          // process; only a real progress event may revive one (see Company.init).
-          if (worker.adopted) continue
-          scoped.heartbeat(worker.id)
-          scoped.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
-          const task = scoped.getTask(worker.taskId)
-          if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
-        }
-        // Children that died without an end event are reclaimed by their heartbeat.
-        scoped.reconcileWorkers()
-        // An assignment whose child stopped answering is reported, not left
-        // silent. The host is asked first: only it can say a child is gone.
-        for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
-        // A parked report is retried here and consumed on success: the parked
-        // copy is the record, so a delivery removes it instead of leaving a
-        // second one behind.
-        // The parked copy is taken before the attempt and put back only when
-        // the attempt failed: a retry that keeps the file would re-report on
-        // every tick.
-        for (const report of scoped.parkedReports()) {
-          scoped.dropParkedReport(report.assignmentId)
-          const outcome = deliverAssignment(report)
-          if (!outcome?.ok) hub.parkReport(report)
-        }
-      })
+      try {
+        storage.run(scopeOfCompany(scoped), () => renewWorkspace(scoped))
+      } catch (error) {
+        // A workspace whose store is unreadable must not stop the others.
+        recordTickProblem(scoped, 'tick/workspace-failed', {
+          workspaceId: scoped?.workspace?.id ?? null,
+          error: describeError(error),
+        })
+      }
     }
-  }, 60 * 1000)
+
+    // A session resolves to one workspace for the whole tick: many reports can
+    // share a parent, and findBySession scans every workspace.
+    const placements = new Map()
+    const placementOf = sessionId => {
+      if (!placements.has(sessionId)) placements.set(sessionId, hub.findBySession(sessionId))
+      return placements.get(sessionId)
+    }
+
+    // Parked reports are global, but delivery must run in the parent's
+    // workspace scope because the company facade is scope-dependent. The hub
+    // mutation that removes a delivered copy happens after that scope closes:
+    // the parked store belongs to the hub, not to a company.
+    let parked
+    try {
+      parked = hub.parkedReports()
+    } catch (error) {
+      // Without the list there is nothing to retry, but the tick still ends
+      // cleanly and the durable copies stay where they are.
+      recordTickProblem(null, 'tick/parked-unreadable', { error: describeError(error) })
+      // The retry queue is unknown, so nothing can be filtered this tick. A
+      // ledger id may only be forgotten against a list that was actually read,
+      // and this reader shares the directory that just failed: asking it here
+      // would throw out of the very catch that exists to contain that failure.
+      // The prune of the next readable tick does the forgetting.
+      // The naming ledger is left alone: clearing it would name every report
+      // again once the list is readable. Ids of reports that left the queue
+      // during the outage are pruned by the first tick that can read the list.
+      //
+      // The copies held in memory are not waiting on that list: each one is a
+      // file of its own, and a restart during the outage would not know the
+      // parent already has it. They are settled before the tick gives up.
+      settleDeliveredParked()
+      return
+    }
+    // Anyone may deliver a copy (a request path, another host), so the memory of
+    // what has already been named is pruned against what is still on disk: an id
+    // that left the queue is forgotten, and can be named again if it returns.
+    // A copy whose unlink failed is still on disk but already delivered, so it
+    // leaves the retry queue until its file is gone. Forgetting it while the
+    // file is still there would hand the parent the same report again.
+    const retryable = parked.filter(report => !deliveredParked.has(report.assignmentId))
+    // The naming ledger follows what the disk still lists as waiting, not the
+    // retry subset: an id held back by this process is still one the parent has
+    // to be resolved for, so pruning it here would name the same report again on
+    // the tick that finally retries it. Only ids whose copies left the disk go.
+    const onDisk = new Set(parked.map(report => report.assignmentId))
+    for (const assignmentId of parkNoted) if (!onDisk.has(assignmentId)) parkNoted.delete(assignmentId)
+    // Bounded by the queue, always: an id this tick drops is forgotten here, and
+    // the prune above forgets an id another path dropped.
+    for (const report of retryable) {
+      try {
+        retryParkedReport(report, placementOf)
+      } catch (error) {
+        // One report's failure must not stop the reports queued behind it.
+        recordTickProblem(null, 'tick/report-failed', {
+          assignmentId: report?.assignmentId ?? null,
+          error: describeError(error),
+        })
+      }
+    }
+
+    settleDeliveredParked()
+
+    // A copy whose unlink failed is out of the queue but still on disk. Its
+    // content is bookkeeping — the delivery is recorded in `reports/` and the
+    // event log — so it is cleared here rather than left to pile up.
+    try {
+      // The last-resort ledger may forget an id only once its file is gone:
+      // clearing it wholesale would let a copy whose mark could not be written
+      // be handed over a second time. The two readers together cover every file
+      // on disk, marked delivered or not.
+      if (deliveredParked.size > 0) {
+        const onDisk = new Set([
+          ...hub.parkedReports().map(report => report.assignmentId),
+          ...hub.deliveredParkedReports().map(report => report.assignmentId),
+        ])
+        for (const assignmentId of deliveredParked) {
+          // Only a file that is really gone may be forgotten: the list readers
+          // skip a copy they cannot parse, and forgetting that one would hand it
+          // over again as soon as it became readable.
+          if (onDisk.has(assignmentId)) continue
+          if (hub.hasParkedReport(assignmentId)) continue
+          deliveredParked.delete(assignmentId)
+        }
+      }
+      // The reconcile above runs first so a copy another host marked mid-tick is
+      // still visible to it; only then are the marked copies swept.
+      hub.purgeDeliveredParkedReports()
+    } catch (error) {
+      recordTickProblem(null, 'tick/purge-failed', { error: describeError(error) })
+    }
+  }
+
+  /**
+   * Give every copy held in memory its durable mark, then clear it away. A copy
+   * lands here when both the unlink and the marker failed, so this process is
+   * the only record that the parent already has the report and a restart would
+   * hand it over again. Each file is touched on its own, so one unreadable file
+   * or directory cannot stop the others.
+   */
+  function settleDeliveredParked() {
+    for (const assignmentId of deliveredParked) {
+      try {
+        // The marker is retried first: a copy that can be marked keeps the
+        // record a restart needs, which is the whole point of settling it. It is
+        // removed either way — the parent already has the report, so the file is
+        // bookkeeping, and a file that cannot be parsed can never be marked. What
+        // must not happen is forgetting the id while the file is still there.
+        hub.markParkedReportDelivered(assignmentId)
+        if (hub.dropParkedReport(assignmentId) === false) continue
+        if (hub.hasParkedReport(assignmentId)) continue
+        deliveredParked.delete(assignmentId)
+      } catch {
+        // Still unwritable: keeping the id is what stops a second delivery.
+      }
+    }
+  }
+
+  /** One workspace's renewal pass. Throws to the caller, which logs it. */
+  function renewWorkspace(scoped) {
+    // A card that is no longer running must not keep a slot, whatever the
+    // worker registry says: finish, cancel and requeue all release here.
+    scoped.releaseClosedWorkers()
+    for (const worker of scoped.workers.active) {
+      if (!worker?.taskId) continue
+      // A registry restored from disk describes children of an earlier host
+      // process; only a real progress event may revive one (see Company.init).
+      if (worker.adopted) continue
+      scoped.heartbeat(worker.id)
+      scoped.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+      const task = scoped.getTask(worker.taskId)
+      if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
+    }
+    // Children that died without an end event are reclaimed by their heartbeat.
+    scoped.reconcileWorkers()
+    // An assignment whose child stopped answering is reported, not left
+    // silent. The host is asked first: only it can say a child is gone.
+    for (const record of scoped.sweepAssignments(hostChildIsLive)) {
+      try {
+        deliverAssignment(record)
+      } catch (error) {
+        // The sweep already settled the record, so it is out of the active list
+        // and the next tick would not look at it again. A copy on disk is what
+        // keeps a failed write from losing the report: the parked retry picks it
+        // up, exactly as it does for a parent that was not there yet.
+        recordTickProblem(scoped, 'assignment/delivery-failed', {
+          assignmentId: record?.assignmentId ?? null,
+          error: describeError(error),
+        })
+        try {
+          hub.parkReport({ ...record, status: record.status, text: assignmentReportText(record), reason: 'delivery-failed' })
+        } catch (parkingError) {
+          recordTickProblem(scoped, 'assignment/repark-failed', {
+            assignmentId: record?.assignmentId ?? null,
+            error: describeError(parkingError),
+          })
+        }
+      }
+    }
+  }
+
+  /** One parked report's delivery attempt. Never throws to the caller. */
+  function retryParkedReport(report, placementOf) {
+    let placement
+    try {
+      placement = placementOf(report.parentSessionId)
+    } catch (error) {
+      // A lookup that throws leaves the parent just as unreachable as a hub
+      // that does not know it, so it is named once and the copy is kept.
+      parkUnplaceable(report, error)
+      return
+    }
+    const scoped = placement ? hub.get(placement) : null
+    if (!scoped) {
+      // A parent this hub cannot place will not appear later by itself, and a
+      // silent `continue` would hide it forever. Name it once and keep the
+      // durable copy so an operator can still act on it.
+      parkUnplaceable(report)
+      return
+    }
+    const delivered = storage.run(scopeOfCompany(scoped), () => {
+      // The parked copy is the record: drop it only once the parent has
+      // actually received the report, so a failed attempt stays retryable.
+      // `deliverAssignment` reaches `hub.deliverReport()`, which parks the
+      // report again by itself when the parent cannot be placed or the
+      // workspace disagrees; any other refusal leaves the copy where it is.
+      try {
+        return deliverAssignment(report)
+      } catch (error) {
+        // Logging must not abort the tick: a throw here would skip every
+        // remaining parked report.
+        recordTickProblem(scoped, 'report/retry-failed', {
+          assignmentId: report.assignmentId,
+          error: describeError(error),
+        })
+        return null
+      }
+    })
+    // A refusal needs no re-parking: the copy was never removed, so it is still
+    // where the next tick looks for it. Only a delivered report loses its copy.
+    if (delivered?.ok) {
+      // The parent has the report; the file is only bookkeeping now. A failed
+      // unlink must not turn a delivered report into a second delivery, so the
+      // failure is named and the copy is left for the ledger check to clear.
+      try {
+        hub.dropParkedReport(report.assignmentId)
+      } catch (error) {
+        // The failed unlink is a delivery trace, so it is named once here. The
+        // copy is settled by the next step, and repeating this line every minute
+        // would say nothing new.
+        recordTickProblem(scoped, 'report/undroppable', {
+          assignmentId: report.assignmentId,
+          error: describeError(error),
+        })
+        // The parent has the report, so the file must never be read as still
+        // waiting. The mark goes into the file because this process may not be
+        // the one that retries: an in-memory list would forget on restart and
+        // hand the same report over again.
+        // A mark that throws and a mark that quietly answers `false` are the same
+        // fact: the file cannot say the parent has this report. Both go to the
+        // memory that stands in for the file.
+        let marked = false
+        let markingError = null
+        try {
+          marked = hub.markParkedReportDelivered(report.assignmentId) !== false
+        } catch (error) {
+          markingError = error
+        }
+        if (!marked) {
+          deliveredParked.add(report.assignmentId)
+          recordTickProblem(scoped, 'report/undeliverable-marker', {
+            assignmentId: report.assignmentId,
+            error: describeError(error),
+            markingError: describeError(markingError ?? 'the copy could not be marked'),
+          })
+        }
+      }
+      parkNoted.delete(report.assignmentId)
+    }
+  }
   /**
    * What the host knows about one child. `true` alive, `false` gone, null when
    * this host exposes no such answer — the sweep treats null as unresponsive

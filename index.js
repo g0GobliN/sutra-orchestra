@@ -1047,15 +1047,15 @@ export function apply(ctx, config = {}) {
     // Compared against every file the pass read: one more file, or one file past
     // the size this pass saw, is a change worth another pass.
     if (legacyAdoptedAt) {
-      const same = stamp.length === legacyAdoptedAt.length
-        && stamp.every((one, index) => {
+      // Any difference at all is a change worth reading: a file restored from a
+      // backup carries an older time, and its lines would otherwise wait forever.
+      const stale = stamp.length !== legacyAdoptedAt.length
+        || stamp.some((one, index) => {
           const prev = legacyAdoptedAt[index]
-          if (!prev) return false
-          if (one.mtimeMs > prev.mtimeMs) return false
-          if (one.mtimeMs < prev.mtimeMs) return true
-          return one.size <= prev.size
+          if (!prev) return true
+          return one.mtimeMs !== prev.mtimeMs || one.size !== prev.size
         })
-      if (same) return 0
+      if (!stale) return 0
     }
     try {
       const adopted = hub.adoptLegacyParkedReports()

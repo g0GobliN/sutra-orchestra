@@ -1060,6 +1060,11 @@ export function apply(ctx, config = {}) {
       return placements.get(sessionId)
     }
 
+    // How long a copy may sit without a ledger record before it leaves the loop;
+    // its bytes are archived, so this only decides when retrying stops.
+    const MISSING_RECORD_GRACE_MS = 60 * 60 * 1000
+    const missingSince = new Map()
+
     // Parked reports are global, but delivery must run in the parent's
     // workspace scope because the company facade is scope-dependent. The hub
     // mutation that removes a delivered copy happens after that scope closes:
@@ -1097,20 +1102,27 @@ export function apply(ctx, config = {}) {
         continue
       }
       if (!record) {
-        // Absence is not proof of delivery, but a trimmed ledger will never name
-        // this assignment again either. The bytes are archived rather than
-        // dropped, so the retry loop stops rescanning a copy it cannot resolve
-        // while an operator can still read the outcome.
+        // Absence is not proof of delivery: the parent may not have written the
+        // record yet, and a ledger is trimmed. The copy waits out a grace period
+        // first; only then does it leave the loop, and even then its bytes are
+        // kept for an operator instead of being dropped.
+        const firstSeen = missingSince.get(report.assignmentId) ?? Date.now()
+        missingSince.set(report.assignmentId, firstSeen)
         if (!parkNoted.has(report.assignmentId)) {
           parkNoted.add(report.assignmentId)
-          hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
-          scoped.logEvent('report/no-record', { assignmentId: report.assignmentId, reason: 'the ledger holds no assignment for this report' }, 'controller')
+          scoped.logEvent('report/no-record', { assignmentId: report.assignmentId, reason: 'the ledger holds no assignment for this report yet' }, 'controller')
         }
+        if (Date.now() - firstSeen < MISSING_RECORD_GRACE_MS) continue
+        missingSince.delete(report.assignmentId)
+        hub.archiveParkedReport(report.assignmentId, 'no-ledger-record')
+        scoped.logEvent('report/orphaned', { assignmentId: report.assignmentId, reason: 'no ledger record after the grace period' }, 'controller')
         continue
       }
-      // The ledger owns identity, the parked copy owns the outcome text. A field
-      // both carry resolves to the record, which is the newer of the two.
-      const outcome = { ...report, ...record, workspaceId: record.workspaceId ?? report.workspaceId, report: report.report ?? record.report, status: record.status }
+      missingSince.delete(report.assignmentId)
+      // The ledger owns identity, the parked copy owns the outcome it wrote. The
+      // record decides where the report belongs and whether it was delivered; it
+      // does not rewrite what the child said.
+      const outcome = { ...record, ...report, assignmentId: record.assignmentId, workspaceId: record.workspaceId ?? report.workspaceId }
       const delivered = storage.run(scopeOfCompany(scoped), () => {
         // The parked copy is the record: drop it only once the parent has
         // actually received the report, so a failed attempt stays retryable.

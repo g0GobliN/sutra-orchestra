@@ -1040,7 +1040,11 @@ export function apply(ctx, config = {}) {
   // isolated on its own, and a failure is logged rather than propagated. A
   // tick that is still running when the next one fires is skipped, so a slow
   // workspace cannot stack ticks on top of each other.
-  let ticking = false
+  // Ownership of the running tick is a token, not a flag plus a counter: a run
+  // written off as stuck keeps its own object, so its `finally` can only clear
+  // a guard it still holds. A boolean and a generation number have to agree
+  // with each other on every path; one token cannot disagree with itself.
+  let running = null
   /** How long one tick may hold the guard before the next one takes it back. */
   const STUCK_TICK_MS = 2 * 60 * 1000
   /**
@@ -1049,38 +1053,28 @@ export function apply(ctx, config = {}) {
    */
   const uptimeMs = () => Math.round(performance.now())
   let startedAt = 0
-  /**
-   * Which run owns the guard, so a `finally` only clears the guard it took.
-   * Starting a body bumps this, so a run written off as stuck finds a different
-   * number when it returns and leaves the guard alone. The tick is synchronous,
-   * so reaching that with a newer run still holding the guard would take a tick
-   * that awaits something; no test covers it because the outcome is unreachable
-   * today, and the check is kept as insurance for a tick that does.
-   */
-  let tickGeneration = 0
   // The body below is synchronous: nothing it calls waits, so a callback always
-  // finishes before the timer can fire again and `ticking` is only ever true
-  // for a re-entrant call, which cannot happen. The guard and the stuck release
-  // are therefore insurance for a tick that someday awaits; while it does not,
-  // freeing the guard cannot put a second body on top of a running one.
+  // finishes before the timer can fire again and `running` is only ever held by
+  // a re-entrant call, which cannot happen. The guard and the stuck release are
+  // therefore insurance for a tick that someday awaits.
   const livenessTick = setInterval(() => {
-    if (ticking) {
-      // A tick that never returns would otherwise skip for the life of the
-      // process, and every workspace would stop being renewed. After two
-      // intervals the guard is written off so the next interval can run; this
-      // callback only releases it and never starts a second body of its own.
+    if (running) {
+      // A tick that never returns would skip for the life of the process, and
+      // every workspace would stop being renewed. After two intervals the guard
+      // is written off so the next interval can start a run; this callback only
+      // releases it and never starts a body of its own.
       const waited = uptimeMs() - startedAt
       if (waited < STUCK_TICK_MS) {
         recordTickProblem(null, 'tick/skipped', { reason: 'the previous tick is still running', waitedMs: waited })
         return
       }
       recordTickProblem(null, 'tick/stuck', { reason: 'a tick outlived two intervals and was released', waitedMs: waited })
-      ticking = false
+      running = null
       return
     }
-    ticking = true
+    const mine = {}
+    running = mine
     startedAt = uptimeMs()
-    const run = ++tickGeneration
     try {
       runLivenessTick()
     } catch (error) {
@@ -1088,7 +1082,7 @@ export function apply(ctx, config = {}) {
       recordTickProblem(null, 'tick/failed', { error: describeError(error) })
     } finally {
       // Only the run that still owns the guard may release it.
-      if (run === tickGeneration) ticking = false
+      if (running === mine) running = null
     }
   }, 60 * 1000)
 
